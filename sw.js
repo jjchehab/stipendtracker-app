@@ -1,5 +1,5 @@
 /* StipendTracker offline support: keeps a copy of the app on the device. */
-var CACHE = 'stipendtracker-v13';
+var CACHE = 'stipendtracker-v14';
 var FILES = [
   './', 'index.html', 'manifest.webmanifest',
   'css/styles.css',

@@ -823,6 +823,33 @@
     return tc('t-big full', head + '<table class="tbl">' + rows + '</table>');
   }
 
+  // ----- Heads-up -----
+  function headsCard() {
+    var h = S.headsUp();
+    var cmp = '';
+    if (h.usual !== null) {
+      var diff = h.usual - h.last7;
+      if (Math.abs(diff) < Math.max(1, h.usual * 0.05)) cmp = T('About a usual week');
+      else cmp = T(diff > 0 ? '{amount} less than a usual week' : '{amount} more than a usual week', { amount: money(Math.abs(diff)) });
+    }
+    var html = '<h3 class="t">Heads-up</h3>' +
+      '<div class="heads-stat"><div><div class="label" style="margin:0 0 4px">Last 7 days</div><div class="heads-amt">' + money(h.last7) + '</div></div>' +
+      (cmp ? '<div class="muted small heads-cmp">' + esc(cmp) + '</div>' : '') + '</div>';
+    if (h.warnings.length === 0) {
+      html += '<div class="muted small">' + esc(T('Nothing to worry about this week 🎉')) + '</div>';
+    } else {
+      html += '<div class="stack-sm" style="gap:8px">' + h.warnings.map(function (w) {
+        var over = w.level === 'over';
+        var title = over ? T('{name} is over budget by {amount}', { name: w.name, amount: money(w.over) }) : T('{name} is running high', { name: w.name });
+        var vars = { spent: money(w.spent), budget: money(w.budget), amount: money(w.over) };
+        var detail = over ? T('{spent} of {budget} used.', vars)
+          : pl(w.left, '{spent} of {budget} used with {n} day left. At this pace: about {amount} over.', '{spent} of {budget} used with {n} days left. At this pace: about {amount} over.', vars);
+        return '<div class="heads-row"><span class="heads-dot" style="background:var(' + (over ? '--red' : '--yellow') + ')"></span><div><div class="strong" translate="no">' + esc(title) + '</div><div class="muted small">' + esc(detail) + '</div></div></div>';
+      }).join('') + '</div>';
+    }
+    return tc('t-heads full', html);
+  }
+
   function renderTrends() {
     var x = S.trendExtras();
     ui.trendData = x;
@@ -830,7 +857,7 @@
       '<div class="trend-cols">' +
       '<div class="tcol">' + thisMonthCard(x) + streaksCard(x) + checkupCard(x) + committedCard(x) + '</div>' +
       '<div class="tcol">' + chartCard(x) + paceCard(x) + safeCard(x) + calendarCard(x) + ballerCardTrend(x) + '</div>' +
-      biggestCard(x) + '</div></div>';
+      headsCard() + biggestCard(x) + '</div></div>';
   }
 
   function renderCategory() {
@@ -885,7 +912,8 @@
 
   function originalNote(e) {
     if (!e.originalCurrency) return '';
-    return '<div class="muted small orig">' + esc(T('{orig} at {rate}', { orig: S.moneyIn(e.originalCurrency, e.originalAmount), rate: e.rate.toFixed(4) })) + '</div>';
+    return '<div class="muted small orig">' + esc(T('{orig} at {rate}', { orig: S.moneyIn(e.originalCurrency, e.originalAmount), rate: e.rate.toFixed(4) })) +
+      (e.approx ? ' <span class="approx">' + esc(T('· approximate rate')) + '</span>' : '') + '</div>';
   }
 
   function sumLine(label, value) {
@@ -1080,6 +1108,7 @@
       '<div class="card stack-sm"><h3>Currency</h3><div class="muted small">Your budgets are in this currency. When you log an entry in a different one, it is converted at that day\'s exchange rate.</div>' +
       currencyButtons('set-currency', S.state.currency) + '</div>' +
       '<div class="card stack-sm"><h3>Pay period</h3>' + settingsPay() + '</div>' +
+      '<div class="card stack-sm"><h3>Quick tour</h3><div class="muted small">A 30-second walk through the main parts of the app.</div><div class="edit-row"><button class="pill small" data-action="tour-replay">Replay the tour</button></div></div>' +
       '<div class="card stack-sm"><h3>Backup</h3><div class="muted small">Your data lives only on this device. Save a backup file now and then, and keep it somewhere safe.</div>' +
       '<div class="edit-row"><button class="pill small" data-action="export-backup">Save backup file</button>' +
       '<button class="pill small" data-action="pick-import">Restore from backup…</button>' +
@@ -1154,8 +1183,34 @@
     return T('{n} selected', { n: chosen.length }) + ' · ' + S.moneyIn(ui.review.sourceCur, total);
   }
 
+  function dayKeyOf(d) { return d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate(); }
+
+  /** Marks rows that match something you already logged (same date, same amount). Runs on every draw. */
+  function flagDuplicates(r) {
+    var map = {};
+    if (r.sourceCur === S.state.currency) {
+      S.state.entries.forEach(function (e) {
+        var k = dayKeyOf(new Date(e.date)) + '|' + Math.round(e.amount * 100);
+        map[k] = (map[k] || 0) + 1;
+      });
+    }
+    r.rows.forEach(function (row) {
+      if (row.note && !row.dupFlag) return; // already imported, or before your start date
+      var k = dayKeyOf(row.date) + '|' + Math.round(row.amount * 100);
+      var hit = map[k] > 0;
+      if (hit) map[k]--;
+      if (hit && !row.dupFlag) {
+        row.dupFlag = true; row.include = false;
+        row.note = 'Possible duplicate: you already logged this amount on this date';
+      } else if (!hit && row.dupFlag) {
+        row.dupFlag = false; row.include = true; row.note = '';
+      }
+    });
+  }
+
   function renderImportModal() {
     var r = ui.review;
+    flagDuplicates(r);
     var options = S.entryOptions();
     var summary = pl(r.result.transactions.length, '{n} purchase found in {file}', '{n} purchases found in {file}', { file: r.fileName });
     if (r.result.skippedIncoming > 0) summary += ' · ' + pl(r.result.skippedIncoming, '{n} incoming payment skipped', '{n} incoming payments skipped');
@@ -1191,6 +1246,10 @@
       return html;
     }
 
+    var dupCount = r.rows.filter(function (x) { return x.dupFlag; }).length;
+    if (dupCount > 0) {
+      html += '<div class="small" style="color:var(--yellow)">' + esc(pl(dupCount, '{n} possible duplicate was left unticked. Tick it if it is a real second purchase.', '{n} possible duplicates were left unticked. Tick any that are real second purchases.')) + '</div>';
+    }
     html += '<div class="imp-toolbar">' +
       '<button class="pill small" data-action="imp-include" data-value="1">Select all</button>' +
       '<button class="pill small" data-action="imp-include" data-value="0">Select none</button>' +
@@ -1263,7 +1322,7 @@
     var days = {}, unique = [];
     list.forEach(function (item) {
       var k = item.date.getFullYear() + '-' + item.date.getMonth() + '-' + item.date.getDate();
-      if (!days[k]) { days[k] = { date: item.date, rate: null }; unique.push(days[k]); }
+      if (!days[k]) { days[k] = { date: item.date, rate: null, old: false }; unique.push(days[k]); }
       item.dayKey = k;
     });
     var oldRates = 0, next = 0, failed = false;
@@ -1272,7 +1331,7 @@
       var d = unique[next++];
       return S.getRate(from, to, d.date).then(function (r) {
         d.rate = r.rate;
-        if (r.source === 'old') oldRates++;
+        if (r.source === 'old') { oldRates++; d.old = true; }
       }).then(worker);
     }
     var workers = [];
@@ -1284,10 +1343,11 @@
         item.originalAmount = item.amount;
         item.originalCurrency = from;
         item.rate = rate;
+        if (days[item.dayKey].old) item.approx = true;
         item.amount = Math.round(item.amount * rate * 100) / 100;
         delete item.dayKey;
       });
-      finishImport(list, fps, rules, chosen, oldRates ? T('Some rates came from the newest saved day because you were offline.') : '');
+      finishImport(list, fps, rules, chosen, oldRates ? T('Some rates came from the newest saved day because you were offline. Those entries are marked “approximate rate”.') : '');
     }).catch(function () {
       failed = true;
       review.converting = false;
@@ -1530,7 +1590,8 @@
     var right = info.days === 0
       ? '<div class="pay-days">' + esc(T("It's Pay Day! 🎉")) + '</div>'
       : '<div class="pay-days">' + esc(pl(info.days, '{n} day', '{n} days')) + '</div><div class="muted small">' + esc(T('until Pay Day! 💸')) + '</div>';
-    return '<div class="card pay-strip">' + left + '<div class="pay-right">' + right + '</div></div>';
+    var tint = info.status === 'onPace' ? 'green' : (info.status === 'slightlyHigh' ? 'yellow' : 'red');
+    return '<div class="card pay-strip pay-' + tint + '">' + left + '<div class="pay-right">' + right + '</div></div>';
   }
 
   function periodPreview(day) {
@@ -1677,6 +1738,87 @@
     return true;
   }
 
+  // ---------- first-run tour ----------
+
+  var TOUR = [
+    { title: 'Welcome to StipendTracker 👋', text: 'Here is a 30-second tour of the four things you will use most. You can skip it any time.', target: null },
+    { title: 'Log a purchase', text: 'Pick a category, type the amount and press Enter. Add a note if you like.', target: 'entry' },
+    { title: 'Or import a bank file', text: 'Santander PDFs and CSV files from most banks. You review everything before it is added.', target: 'import' },
+    { title: 'Save a backup now and then', text: 'Your data lives only on this device. Settings → Save backup file keeps it safe.', target: 'settings' }
+  ];
+
+  function tourTarget(kind) {
+    if (kind === 'entry') { var f = document.querySelector('[data-form="category"]'); return f ? f.closest('.card') : null; }
+    if (kind === 'import') return document.querySelector('[data-action="import-pdf"]');
+    if (kind === 'settings') return document.querySelector('[data-action="open-settings"]');
+    return null;
+  }
+
+  function removeTour() {
+    var old = document.getElementById('tour-root');
+    if (old) old.remove();
+  }
+
+  function drawTour() {
+    removeTour();
+    if (!ui.tour) return;
+    var step = TOUR[ui.tour.step];
+    var last = ui.tour.step === TOUR.length - 1;
+    var root = document.createElement('div');
+    root.id = 'tour-root';
+    root.setAttribute('role', 'dialog');
+    root.setAttribute('aria-label', T('Quick tour'));
+    var dots = TOUR.map(function (x, i) { return '<span class="tour-dot' + (i === ui.tour.step ? ' on' : '') + '"></span>'; }).join('');
+    root.innerHTML = '<div class="tour-dim"></div><div class="tour-spot" style="display:none"></div>' +
+      '<div class="tour-tip"><div class="tour-title">' + esc(T(step.title)) + '</div><div class="tour-text">' + esc(T(step.text)) + '</div>' +
+      '<div class="tour-foot"><div class="tour-dots">' + dots + '</div><div class="tour-btns">' +
+      (last ? '' : '<button class="tour-skip" data-action="tour-skip">' + esc(T('Skip')) + '</button>') +
+      '<button class="tour-next" data-action="' + (last ? 'tour-skip' : 'tour-next') + '">' + esc(last ? T('Done') : T('Next') + ' ›') + '</button></div></div></div>';
+    document.body.appendChild(root);
+    var tip = root.querySelector('.tour-tip');
+    var spot = root.querySelector('.tour-spot');
+    var dim = root.querySelector('.tour-dim');
+    var W = window.innerWidth, H = window.innerHeight;
+    var el = step.target ? tourTarget(step.target) : null;
+    var w = Math.min(320, W - 24);
+    tip.style.width = w + 'px';
+    if (!el) {
+      dim.style.background = 'rgba(5,10,60,0.72)';
+      tip.style.left = Math.max(12, (W - w) / 2) + 'px';
+      tip.style.top = Math.max(12, (H - tip.offsetHeight) / 2) + 'px';
+      return;
+    }
+    el.scrollIntoView({ block: 'center' });
+    var r = el.getBoundingClientRect();
+    spot.style.cssText = 'display:block;left:' + (r.left - 8) + 'px;top:' + (r.top - 8) + 'px;width:' + (r.width + 16) + 'px;height:' + (r.height + 16) + 'px';
+    var th = tip.offsetHeight;
+    var left = Math.min(Math.max(12, r.left), W - w - 12);
+    var top = r.bottom + 20;
+    if (top + th > H - 12) top = r.top - th - 20;
+    if (top < 12) top = Math.min(r.bottom + 20, Math.max(12, H - th - 12));
+    tip.style.left = left + 'px';
+    tip.style.top = top + 'px';
+  }
+
+  function startTour() {
+    ui.tour = { step: 0 };
+    ui.modal = null;
+    ui.screen = { name: 'home' };
+    ui.menuOpen = false;
+    render();
+    var main = document.getElementById('main');
+    if (main) main.scrollTop = 0;
+    window.scrollTo(0, 0);
+    drawTour();
+  }
+
+  function endTour() {
+    ui.tour = null;
+    removeTour();
+    S.markTourSeen(true);
+    ui.tourOffered = true;
+  }
+
   // ---------- render ----------
 
   function render() {
@@ -1715,6 +1857,11 @@
     I18N.apply(app);
     var tw = document.querySelector('.trend-wrap');
     if (tw) tw.scrollLeft = tw.scrollWidth;
+    if (!ui.tour && !window.__noTour && !S.state.tourSeen && !ui.tourOffered && !ui.modal && ui.screen.name === 'home') {
+      ui.tourOffered = true;
+      ui.tour = { step: 0 };
+    }
+    if (ui.tour) drawTour(); else removeTour();
     if (sameScreen) {
       var n1 = document.getElementById('main'); if (n1) n1.scrollTop = keep.main;
       if (keep.win) window.scrollTo(0, keep.win);
@@ -1772,7 +1919,7 @@
         render();
         return;
       }
-      finishEntry(category, name, when, converted, { originalAmount: amount, originalCurrency: from, rate: r.rate });
+      finishEntry(category, name, when, converted, { originalAmount: amount, originalCurrency: from, rate: r.rate, approx: r.source === 'old' });
     }).catch(function () {
       ui.busy = false;
       ui.message = T("Couldn't get an exchange rate. Connect to the internet once and try again, or switch back to {main}.", { main: main });
@@ -1786,6 +1933,7 @@
       entry.originalAmount = conversion.originalAmount;
       entry.originalCurrency = conversion.originalCurrency;
       entry.rate = conversion.rate;
+      if (conversion.approx) entry.approx = true;
     }
     S.addEntry(entry);
     ui.form.amount = '';
@@ -1809,6 +1957,7 @@
         }
       }
     }
+    if (conversion && conversion.approx) ui.message += ' ' + T('⚠ Approximate rate: you are offline, so the newest saved rate was used.');
     render();
     var amountInput = document.querySelector('[data-form="amount"]');
     if (amountInput) amountInput.focus();
@@ -1909,6 +2058,9 @@
         ui.message = '';
         render();
         break;
+      case 'tour-next': if (ui.tour) { ui.tour.step++; drawTour(); } break;
+      case 'tour-skip': endTour(); break;
+      case 'tour-replay': startTour(); break;
       case 'go-home': go({ name: 'home' }); break;
       case 'go-history': go({ name: 'history' }); break;
       case 'toggle-cats': ui.showCategories = !ui.showCategories; render(); break;

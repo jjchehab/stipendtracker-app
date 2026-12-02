@@ -147,6 +147,7 @@
       rates: {},
       periodRules: DEFAULT_RULES.map(function (r) { return { from: r.from, day: r.day }; }),
       pay: { freq: 'monthly', weekday: 5, anchor: '' },
+      tourSeen: false,
       lastBackupAt: null,
       backupSnoozedUntil: null,
       recurring: []
@@ -196,6 +197,7 @@
           entry.originalAmount = Number(e.originalAmount);
           entry.originalCurrency = String(e.originalCurrency);
           entry.rate = Number(e.rate);
+          if (e.approx) entry.approx = true;
         }
         return entry;
       }),
@@ -219,6 +221,7 @@
       rates: (raw.rates && typeof raw.rates === 'object') ? raw.rates : {},
       periodRules: cleanRules(raw.periodRules),
       pay: cleanPay(raw.pay),
+      tourSeen: !!raw.tourSeen,
       lastBackupAt: raw.lastBackupAt || null,
       backupSnoozedUntil: raw.backupSnoozedUntil || null,
       recurring: cleanRecurring(raw.recurring)
@@ -539,6 +542,7 @@
       e.originalAmount = entry.originalAmount;
       e.originalCurrency = entry.originalCurrency;
       e.rate = entry.rate;
+      if (entry.approx) e.approx = true;
     }
     state.entries.push(e);
     save();
@@ -554,7 +558,7 @@
     if (patch.date !== undefined) e.date = toISO(patch.date);
     if (patch.name !== undefined) e.name = patch.name || null;
     if (patch.original !== undefined) {
-      delete e.originalAmount; delete e.originalCurrency; delete e.rate;
+      delete e.originalAmount; delete e.originalCurrency; delete e.rate; delete e.approx;
       if (patch.original && patch.original.amount > 0 && patch.original.rate > 0) {
         e.originalAmount = patch.original.amount;
         e.originalCurrency = patch.original.currency;
@@ -608,6 +612,7 @@
         e.originalAmount = item.originalAmount;
         e.originalCurrency = item.originalCurrency;
         e.rate = item.rate;
+        if (item.approx) e.approx = true;
       }
       state.entries.push(e);
       ids.push(e.id);
@@ -932,6 +937,52 @@
   }
 
 
+
+  // ---------- heads-up box on Trends ----------
+
+  /** The last 7 days (everyday spending only) and any category that is over budget or running high. */
+  function headsUp() {
+    var now = new Date();
+    var today = midnight(now);
+    var range = periodRange(now);
+    var rs = rows(now);
+    var fixed = {};
+    rs.forEach(function (r) { if (r.isFixedBill) fixed[r.name] = true; });
+    function counts(e) { return e.category !== BALLER && !e.recurringId && !fixed[e.category] && !isSavings(e.category); }
+    var from = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6);
+    var to = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+    var last7 = 0;
+    state.entries.forEach(function (e) {
+      var d = new Date(e.date);
+      if (counts(e) && d >= from && d < to) last7 += e.amount;
+    });
+    // a usual week, from finished periods
+    var byKey = {};
+    state.entries.forEach(function (e) {
+      if (!counts(e)) return;
+      var k = periodKey(new Date(e.date));
+      if (k < range.key) byKey[k] = (byKey[k] || 0) + e.amount;
+    });
+    var keys = Object.keys(byKey);
+    var sum = 0, dayCount = 0;
+    keys.forEach(function (k) { sum += byKey[k]; dayCount += periodRange(startOfKey(k)).days; });
+    var usual = (keys.length && dayCount > 0) ? sum / dayCount * 7 : null;
+    var dayNum = daysIntoPeriod(now);
+    var left = Math.max(range.days - dayNum, 0);
+    var warnings = [];
+    rs.forEach(function (r) {
+      if (r.isFixedBill || isSavings(r.name) || r.budget <= 0) return;
+      if (r.spent > r.budget + 0.005) {
+        warnings.push({ name: r.name, level: 'over', spent: r.spent, budget: r.budget, over: r.spent - r.budget, left: left });
+      } else if (!isGracePeriod(now) && rowStatus(r, now) !== 'onPace' && dayNum > 0) {
+        var projected = r.spent / dayNum * range.days;
+        if (projected - r.budget >= 1) warnings.push({ name: r.name, level: 'high', spent: r.spent, budget: r.budget, over: projected - r.budget, left: left });
+      }
+    });
+    warnings.sort(function (a, b) { return (a.level === b.level ? 0 : a.level === 'over' ? -1 : 1) || b.over - a.over; });
+    return { last7: last7, usual: usual, warnings: warnings.slice(0, 4) };
+  }
+
   // ---------- how often you are paid (only drives the Home message) ----------
 
   var PAY_FREQS = ['weekly', 'biweekly', 'monthly', 'bimonthly'];
@@ -1017,7 +1068,18 @@
       budget = totalBudget(now);
       label = (pay.freq === 'monthly' || range.custom) ? 'This pay period' : 'This month';
     }
-    return { freq: pay.freq, days: days, used: used, budget: budget, label: label };
+    var st;
+    if (pay.freq === 'bimonthly') {
+      st = status(used, expectedTotal(d0) + expectedTotal(d1));
+    } else {
+      st = totalStatus(now);
+    }
+    return { freq: pay.freq, days: days, used: used, budget: budget, label: label, status: st };
+  }
+
+  function markTourSeen(seen) {
+    state.tourSeen = seen !== false;
+    save();
   }
 
   function setPay(p) {
@@ -1240,7 +1302,9 @@
     monthKey: monthKey,
     periodRange: periodRange,
     payInfo: payInfo,
+    headsUp: headsUp,
     setPay: setPay,
+    markTourSeen: markTourSeen,
     payChoices: payChoices,
     cleanPay: cleanPay,
     daysIntoPeriod: daysIntoPeriod,
