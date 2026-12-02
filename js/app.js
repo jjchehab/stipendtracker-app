@@ -374,7 +374,7 @@
       '<div class="msg-row"><div class="msg" id="entry-msg">' + esc(ui.message) + '</div>' +
       '<button class="pill small" data-action="undo-entry">Undo last entry</button></div>' +
       '</div></div>' +
-      ballerCard() + monthTable(now) + '</div>';
+      payStrip() + ballerCard() + monthTable(now) + '</div>';
   }
 
   function renderHistory() {
@@ -1079,8 +1079,7 @@
       '<div class="card stack-sm"><h3>Language</h3>' + langToggle() + '</div>' +
       '<div class="card stack-sm"><h3>Currency</h3><div class="muted small">Your budgets are in this currency. When you log an entry in a different one, it is converted at that day\'s exchange rate.</div>' +
       currencyButtons('set-currency', S.state.currency) + '</div>' +
-      '<div class="card stack-sm"><h3>Pay period</h3><div class="muted small">Pick the day your money arrives. Each period runs from that day to the day before the next one. A change applies from your next period, so the current one and past ones stay exactly as they are.</div>' +
-      '<div class="edit-row"><select data-period-day aria-label="Pay period start day">' + dayOptions(S.upcomingStartDay()) + '</select><span class="muted small">' + esc(ui.periodMsg) + '</span></div></div>' +
+      '<div class="card stack-sm"><h3>Pay period</h3>' + settingsPay() + '</div>' +
       '<div class="card stack-sm"><h3>Backup</h3><div class="muted small">Your data lives only on this device. Save a backup file now and then, and keep it somewhere safe.</div>' +
       '<div class="edit-row"><button class="pill small" data-action="export-backup">Save backup file</button>' +
       '<button class="pill small" data-action="pick-import">Restore from backup…</button>' +
@@ -1427,6 +1426,9 @@
       animate: false,
       currency: '€',
       periodDay: 1,
+      freq: 'monthly',
+      weekday: 5,
+      anchor: '',
       ballerText: '0',
       error: '',
       cats: S.state.categories.map(function (c) {
@@ -1448,6 +1450,87 @@
     var total = setupTotalNumber();
     var text = Math.abs(total - Math.round(total)) < 1e-9 ? String(Math.round(total)) : total.toFixed(2);
     return ui.setup.currency + text;
+  }
+
+  // ---------- how often you are paid ----------
+
+  var FREQS = [['weekly', 'Weekly'], ['biweekly', 'Every 2 weeks'], ['monthly', 'Monthly'], ['bimonthly', 'Every 2 months']];
+
+  function freqOptions(sel) {
+    return FREQS.map(function (f) {
+      return '<option value="' + f[0] + '"' + (f[0] === sel ? ' selected' : '') + '>' + esc(T(f[1])) + '</option>';
+    }).join('');
+  }
+
+  function weekdayName(i, style) {
+    // 2024-01-07 was a Sunday
+    return new Date(2024, 0, 7 + i).toLocaleDateString(I18N.loc(), { weekday: style || 'long' });
+  }
+
+  function weekdayOptions(sel) {
+    var html = '';
+    [1, 2, 3, 4, 5, 6, 0].forEach(function (i) {
+      html += '<option value="' + i + '"' + (i === sel ? ' selected' : '') + '>' + esc(weekdayName(i)) + '</option>';
+    });
+    return html;
+  }
+
+  function nextPayOptions(freq, weekday, dom, anchor) {
+    var list = S.payChoices(freq, weekday, dom);
+    var sel = list.indexOf(anchor) >= 0 ? anchor : list[0];
+    return list.map(function (iso) {
+      var p = iso.split('-');
+      var d = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]));
+      var txt = d.toLocaleDateString(I18N.loc(), { weekday: 'short', day: 'numeric', month: 'short' });
+      return '<option value="' + iso + '"' + (iso === sel ? ' selected' : '') + '>' + esc(txt) + '</option>';
+    }).join('');
+  }
+
+  /** The "how often" card and the matching pay-day fields. mode is 'setup' or 'set'. */
+  function payFields(mode, freq, weekday, anchor, dom) {
+    var a = mode === 'setup' ? 'data-setup' : 'data-pay';
+    var top = '<div class="muted small">' + esc(T("Only used for the message on your Home screen. It doesn't change how your budget works.")) + '</div>' +
+      '<select ' + a + '="freq" style="width:240px" aria-label="' + esc(T('How often are you paid?')) + '">' + freqOptions(freq) + '</select>';
+    var html = '';
+    if (freq === 'weekly' || freq === 'biweekly') {
+      html += '<div class="muted small">' + esc(T('Which day of the week do you get paid? We count down to it on your Home screen.')) + '</div>' +
+        '<select ' + a + '="weekday" style="width:240px" aria-label="' + esc(T('Pay day')) + '">' + weekdayOptions(weekday) + '</select>';
+      if (freq === 'biweekly') {
+        html += '<label class="label" style="margin:6px 0 0">' + esc(T('Your next pay day')) + '</label>' +
+          '<select ' + a + '="next" style="width:240px">' + nextPayOptions('biweekly', weekday, 1, anchor) + '</select>';
+      }
+      html += '<div class="muted small">' + esc(T('Your budget still runs month by month.')) + '</div>';
+    } else if (freq === 'bimonthly') {
+      html += '<div class="muted small">' + esc(T('You get paid every 2 months. Pick the day of the month it lands, then which one is next.')) + '</div>' +
+        '<select ' + (mode === 'setup' ? 'data-setup="day"' : 'data-period-day') + ' style="width:240px" aria-label="' + esc(T('Pay period start day')) + '">' + dayOptions(dom) + '</select>' +
+        '<label class="label" style="margin:6px 0 0">' + esc(T('Your next pay day')) + '</label>' +
+        '<select ' + a + '="next" style="width:240px">' + nextPayOptions('bimonthly', 0, dom, anchor) + '</select>';
+    }
+    return { top: top, rest: html };
+  }
+
+  function settingsPay() {
+    var pay = S.state.pay;
+    var dom = S.upcomingStartDay();
+    var pf = payFields('set', pay.freq, pay.weekday, pay.anchor, dom);
+    var html = '<h4 class="label" style="margin:0">' + esc(T('How often are you paid?')) + '</h4>' + pf.top + pf.rest;
+    if (pay.freq === 'monthly') {
+      html += '<div class="muted small">' + esc(T('Pick the day your money arrives. Each period runs from that day to the day before the next one. A change applies from your next period, so the current one and past ones stay exactly as they are.')) + '</div>' +
+        '<div class="edit-row"><select data-period-day aria-label="Pay period start day">' + dayOptions(dom) + '</select><span class="muted small">' + esc(ui.periodMsg) + '</span></div>';
+    } else if (pay.freq === 'bimonthly') {
+      html += '<div class="muted small">' + esc(ui.periodMsg) + '</div>';
+    }
+    return html;
+  }
+
+  function payStrip() {
+    var info = S.payInfo(new Date());
+    var left = '<div><div class="label" style="margin:0 0 4px">' + esc(T(info.label)) + '</div><div class="pay-used">' +
+      esc(T('{used} of {budget} used', { used: S.state.currency + info.used.toLocaleString(I18N.loc(), { minimumFractionDigits: 2, maximumFractionDigits: 2 }), budget: short(info.budget) })) + '</div></div>';
+    var right = info.days === 0
+      ? '<div class="pay-days">' + esc(T("It's Pay Day! 🎉")) + '</div>'
+      : '<div class="pay-days">' + esc(pl(info.days, '{n} day', '{n} days')) + '</div><div class="muted small">' + esc(T('until Pay Day! 💸')) + '</div>';
+    return '<div class="card pay-strip">' + left + '<div class="pay-right">' + right + '</div></div>';
   }
 
   function periodPreview(day) {
@@ -1523,10 +1606,14 @@
         currencyButtons('setup-currency', s.currency) + '</div>';
     }
     if (s.step === 2) {
+      var pf = payFields('setup', s.freq, s.weekday, s.anchor, s.periodDay);
+      var monthly = s.freq === 'monthly';
       return '<h2 class="step-title">When does your pay period start?</h2>' +
-        '<div class="card stack-sm"><h3>Pay day</h3><div class="muted small">Most stipends arrive once a month. Pick the day yours lands. Each period runs from that day to the day before the next one. If it arrives on the 1st, just leave it as it is.</div>' +
-        '<select data-setup="day" style="width:240px" aria-label="Pay period start day">' + dayOptions(s.periodDay) + '</select>' +
-        '<div class="muted small" id="period-preview">' + esc(periodPreview(s.periodDay)) + '</div></div>';
+        '<div class="card stack-sm"><h3>How often are you paid?</h3>' + pf.top + '</div>' +
+        '<div class="card stack-sm"><h3>Pay day</h3>' +
+        (monthly ? '<div class="muted small">Most stipends arrive once a month. Pick the day yours lands. Each period runs from that day to the day before the next one. If it arrives on the 1st, just leave it as it is.</div>' +
+          '<select data-setup="day" style="width:240px" aria-label="Pay period start day">' + dayOptions(s.periodDay) + '</select>' +
+          '<div class="muted small" id="period-preview">' + esc(periodPreview(s.periodDay)) + '</div>' : pf.rest) + '</div>';
     }
     if (s.step === 3) {
       return '<h2 class="step-title">Starting Baller Budget</h2>' +
@@ -1553,7 +1640,8 @@
       '<div class="card stack-sm"><div class="muted small">Everything here can be changed later in Settings.</div>' +
       '<div class="sum-line"><span>Language</span><span translate="no">' + lang + '</span></div>' +
       '<div class="sum-line"><span>Currency</span><span translate="no">' + esc(s.currency) + '</span></div>' +
-      '<div class="sum-line"><span>Pay period starts on</span><span>' + esc(dayText(s.periodDay)) + '</span></div>' +
+      '<div class="sum-line"><span>Paid</span><span>' + esc(T((FREQS.filter(function (f) { return f[0] === s.freq; })[0] || FREQS[2])[1])) + '</span></div>' +
+      ((s.freq === 'monthly' || s.freq === 'bimonthly') ? '<div class="sum-line"><span>Pay period starts on</span><span>' + esc(dayText(s.periodDay)) + '</span></div>' : '') +
       '<div class="sum-line"><span>Starting Baller Budget</span><span>' + esc(s.currency + (S.parseAmount(s.ballerText) || 0)) + '</span></div>' +
       '<div class="sum-line"><span>Categories</span><span>' + s.cats.length + '</span></div>' +
       '<div class="hr"></div><div class="sum-line strong" style="font-size:16px"><span>Total budget per period</span><span>' + esc(setupTotal()) + '</span></div></div>';
@@ -1582,7 +1670,10 @@
     if (!result) { s.step = 4; return false; }
     var start = validateBaller();
     if (start === null) { s.step = 3; return false; }
-    S.completeSetup({ currency: s.currency, ballerStart: start, categories: result, periodStartDay: s.periodDay });
+    var weeklyPay = s.freq === 'weekly' || s.freq === 'biweekly';
+    var choices = S.payChoices(s.freq, s.weekday, s.periodDay);
+    S.completeSetup({ currency: s.currency, ballerStart: start, categories: result, periodStartDay: weeklyPay ? 1 : s.periodDay,
+      pay: { freq: s.freq, weekday: s.weekday, anchor: (s.freq === 'biweekly' || s.freq === 'bimonthly') ? (choices.indexOf(s.anchor) >= 0 ? s.anchor : choices[0]) : '' } });
     return true;
   }
 
@@ -1595,6 +1686,14 @@
       I18N.apply(app);
       return;
     }
+    // remember where the person was scrolled, so a click doesn't throw them back to the top
+    var keep = { main: 0, side: 0, modal: 0, win: window.pageYOffset || 0, sc: JSON.stringify(ui.screen), md: ui.modal || '' };
+    var o1 = document.getElementById('main'), o2 = document.querySelector('.sidebar'), o3 = document.querySelector('.modal');
+    if (o1) keep.main = o1.scrollTop;
+    if (o2) keep.side = o2.scrollTop;
+    if (o3) keep.modal = o3.scrollTop;
+    var prev = ui._scrollKeep || {};
+    var sameScreen = prev.sc === keep.sc, sameModal = prev.md === keep.md;
     var sc = ui.screen;
     var main;
     if (sc.name === 'home') main = renderHome();
@@ -1616,6 +1715,13 @@
     I18N.apply(app);
     var tw = document.querySelector('.trend-wrap');
     if (tw) tw.scrollLeft = tw.scrollWidth;
+    if (sameScreen) {
+      var n1 = document.getElementById('main'); if (n1) n1.scrollTop = keep.main;
+      if (keep.win) window.scrollTo(0, keep.win);
+    }
+    var n2 = document.querySelector('.sidebar'); if (n2) n2.scrollTop = keep.side;
+    if (sameModal && keep.md) { var n3 = document.querySelector('.modal'); if (n3) n3.scrollTop = keep.modal; }
+    ui._scrollKeep = { sc: keep.sc, md: keep.md };
   }
 
   function go(screen) {
@@ -2000,12 +2106,33 @@
     }
     if (t.hasAttribute('data-period-day')) {
       S.changePeriodStart(Number(t.value));
+      if (S.state.pay.freq === 'bimonthly') S.setPay({ freq: 'bimonthly', weekday: S.state.pay.weekday, anchor: S.payChoices('bimonthly', 0, Number(t.value))[0] });
       ui.periodMsg = T('Saved. It applies from your next period.');
+      render();
+      return;
+    }
+    if (t.getAttribute && t.getAttribute('data-setup') && ui.setup && ['freq', 'weekday', 'next'].indexOf(t.getAttribute('data-setup')) >= 0) {
+      var k = t.getAttribute('data-setup'), su = ui.setup;
+      if (k === 'freq') { su.freq = t.value; su.anchor = ''; }
+      else if (k === 'weekday') { su.weekday = Number(t.value); su.anchor = ''; }
+      else su.anchor = t.value;
+      render();
+      return;
+    }
+    if (t.getAttribute && t.getAttribute('data-pay')) {
+      var pk = t.getAttribute('data-pay'), cur = S.state.pay;
+      var np = { freq: cur.freq, weekday: cur.weekday, anchor: cur.anchor };
+      if (pk === 'freq') { np.freq = t.value; np.anchor = ''; }
+      else if (pk === 'weekday') { np.weekday = Number(t.value); np.anchor = ''; }
+      else np.anchor = t.value;
+      if ((np.freq === 'biweekly' || np.freq === 'bimonthly') && !np.anchor) np.anchor = S.payChoices(np.freq, np.weekday, S.upcomingStartDay())[0];
+      S.setPay(np);
       render();
       return;
     }
     if (t.getAttribute && t.getAttribute('data-setup') === 'day' && ui.setup) {
       ui.setup.periodDay = Number(t.value);
+      ui.setup.anchor = '';
       render();
       return;
     }

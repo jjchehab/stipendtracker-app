@@ -146,6 +146,7 @@
       importedKeys: [],
       rates: {},
       periodRules: DEFAULT_RULES.map(function (r) { return { from: r.from, day: r.day }; }),
+      pay: { freq: 'monthly', weekday: 5, anchor: '' },
       lastBackupAt: null,
       backupSnoozedUntil: null,
       recurring: []
@@ -217,6 +218,7 @@
       importedKeys: Array.isArray(raw.importedKeys) ? raw.importedKeys : [],
       rates: (raw.rates && typeof raw.rates === 'object') ? raw.rates : {},
       periodRules: cleanRules(raw.periodRules),
+      pay: cleanPay(raw.pay),
       lastBackupAt: raw.lastBackupAt || null,
       backupSnoozedUntil: raw.backupSnoozedUntil || null,
       recurring: cleanRecurring(raw.recurring)
@@ -351,6 +353,7 @@
   function completeSetup(opts) {
     state.currency = opts.currency;
     state.periodRules = cleanRules([{ from: '0000-01', day: opts.periodStartDay === undefined ? 1 : opts.periodStartDay }]);
+    state.pay = cleanPay(opts.pay);
     state.lastBackupAt = null;
     state.backupSnoozedUntil = null;
     state.ballerStart = opts.ballerStart;
@@ -928,6 +931,100 @@
     return out;
   }
 
+
+  // ---------- how often you are paid (only drives the Home message) ----------
+
+  var PAY_FREQS = ['weekly', 'biweekly', 'monthly', 'bimonthly'];
+
+  function cleanPay(p) {
+    p = p || {};
+    var wd = Number(p.weekday);
+    return {
+      freq: PAY_FREQS.indexOf(p.freq) >= 0 ? p.freq : 'monthly',
+      weekday: (wd >= 0 && wd <= 6 && wd === Math.floor(wd)) ? wd : 5,
+      anchor: /^\d{4}-\d{2}-\d{2}$/.test(String(p.anchor || '')) ? p.anchor : ''
+    };
+  }
+
+  function isoDay(d) {
+    return d.getFullYear() + '-' + (d.getMonth() < 9 ? '0' : '') + (d.getMonth() + 1) + '-' + (d.getDate() < 10 ? '0' : '') + d.getDate();
+  }
+
+  function parseDay(text) {
+    var p = String(text).split('-');
+    return new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]));
+  }
+
+  function midnight(d) { return new Date(d.getFullYear(), d.getMonth(), d.getDate()); }
+
+  /** The date of a given day-of-month (0 = last day) in the month that is `add` months after the one holding `base`. */
+  function dayInMonth(base, add, day) {
+    var y = base.getFullYear(), m = base.getMonth() + add;
+    var last = new Date(y, m + 1, 0).getDate();
+    return new Date(y, m, day === 0 ? last : Math.min(day, last));
+  }
+
+  /** The next two possible pay days to choose from (ISO dates), for the every-2-weeks and every-2-months options. */
+  function payChoices(freq, weekday, dayOfMonth, now) {
+    var today = midnight(now || new Date());
+    if (freq === 'biweekly') {
+      var d = new Date(today);
+      d.setDate(d.getDate() + ((weekday - d.getDay() + 7) % 7));
+      var d2 = new Date(d); d2.setDate(d2.getDate() + 7);
+      return [isoDay(d), isoDay(d2)];
+    }
+    var first = dayInMonth(today, 0, dayOfMonth);
+    if (first < today) first = dayInMonth(today, 1, dayOfMonth);
+    return [isoDay(first), isoDay(dayInMonth(first, 1, dayOfMonth))];
+  }
+
+  /** Days until pay day, plus how much of the budget is used. Never changes any data. */
+  function payInfo(now) {
+    now = now || new Date();
+    var today = midnight(now);
+    var pay = state.pay;
+    var range = periodRange(now);
+    var DAY = 86400000;
+    var next, days, budget, used, label, origin, oday;
+    var startDay = dayForKey(range.key);
+    if (pay.freq === 'weekly') {
+      days = (pay.weekday - today.getDay() + 7) % 7;
+    } else if (pay.freq === 'biweekly') {
+      var a = pay.anchor ? parseDay(pay.anchor) : parseDay(payChoices('biweekly', pay.weekday, 1, today)[0]);
+      var diff = Math.round((today - a) / DAY);
+      days = diff <= 0 ? -diff : (14 - (diff % 14)) % 14;
+    } else if (pay.freq === 'bimonthly') {
+      origin = pay.anchor ? parseDay(pay.anchor) : parseDay(payChoices('bimonthly', 0, startDay, today)[0]);
+      oday = startDay === 0 ? 0 : origin.getDate();
+      var n = 0;
+      next = origin;
+      while (next < today && n++ < 600) next = dayInMonth(origin, 2 * n, oday);
+      days = Math.round((next - today) / DAY);
+    } else {
+      var after = new Date(range.end.getFullYear(), range.end.getMonth(), range.end.getDate() + 1);
+      days = today.getTime() === range.start.getTime() ? 0 : Math.round((after - today) / DAY);
+    }
+    if (pay.freq === 'bimonthly') {
+      // the two periods between one pay day and the next
+      var last = days === 0 ? next : dayInMonth(next, -2, oday);
+      var d0 = startOfKey(periodKey(last));
+      var d1 = startOfKey(nextKey(periodKey(last)));
+      used = totalSpent(d0) + totalSpent(d1);
+      budget = totalBudget(d0) + totalBudget(d1);
+      label = 'These 2 months';
+    } else {
+      used = totalSpent(now);
+      budget = totalBudget(now);
+      label = (pay.freq === 'monthly' || range.custom) ? 'This pay period' : 'This month';
+    }
+    return { freq: pay.freq, days: days, used: used, budget: budget, label: label };
+  }
+
+  function setPay(p) {
+    state.pay = cleanPay(p);
+    save();
+  }
+
   // ---------- pay period changes ----------
 
   /** Changes the start day from the next period on. Periods that already started stay as they are. */
@@ -1142,6 +1239,10 @@
     sameMonth: sameMonth,
     monthKey: monthKey,
     periodRange: periodRange,
+    payInfo: payInfo,
+    setPay: setPay,
+    payChoices: payChoices,
+    cleanPay: cleanPay,
     daysIntoPeriod: daysIntoPeriod,
     currentStartDay: currentStartDay,
     upcomingStartDay: upcomingStartDay,
