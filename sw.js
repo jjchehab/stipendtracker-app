@@ -1,5 +1,5 @@
 /* StipendTracker offline support: keeps a copy of the app on the device. */
-var CACHE = 'stipendtracker-v14';
+var CACHE = 'stipendtracker-v18';
 var FILES = [
   './', 'index.html', 'manifest.webmanifest',
   'css/styles.css',
@@ -10,7 +10,10 @@ var FILES = [
 ];
 
 self.addEventListener('install', function (event) {
-  event.waitUntil(caches.open(CACHE).then(function (cache) { return cache.addAll(FILES); }).then(function () { return self.skipWaiting(); }));
+  // ask the network for fresh copies, never the browser's 10-minute memory of the old ones
+  event.waitUntil(caches.open(CACHE).then(function (cache) {
+    return Promise.all(FILES.map(function (f) { return cache.add(new Request(f, { cache: 'reload' })); }));
+  }).then(function () { return self.skipWaiting(); }));
 });
 
 self.addEventListener('activate', function (event) {
@@ -25,7 +28,7 @@ self.addEventListener('fetch', function (event) {
   if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
   event.respondWith(caches.open(CACHE).then(function (cache) {
     return cache.match(req, { ignoreSearch: true }).then(function (cached) {
-      var fresh = fetch(req).then(function (res) {
+      var fresh = fetch(req.url, { cache: 'no-cache' }).then(function (res) {
         if (res && res.ok) cache.put(req, res.clone());
         return res;
       }).catch(function () { return cached; });

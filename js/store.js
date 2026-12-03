@@ -148,6 +148,7 @@
       periodRules: DEFAULT_RULES.map(function (r) { return { from: r.from, day: r.day }; }),
       pay: { freq: 'monthly', weekday: 5, anchor: '' },
       tourSeen: false,
+      goals: { mode: 'priority', baseMode: 'priority', modeLog: [], since: '', seq: 0, items: [] },
       lastBackupAt: null,
       backupSnoozedUntil: null,
       recurring: []
@@ -222,6 +223,7 @@
       periodRules: cleanRules(raw.periodRules),
       pay: cleanPay(raw.pay),
       tourSeen: !!raw.tourSeen,
+      goals: cleanGoals(raw.goals),
       lastBackupAt: raw.lastBackupAt || null,
       backupSnoozedUntil: raw.backupSnoozedUntil || null,
       recurring: cleanRecurring(raw.recurring)
@@ -938,6 +940,309 @@
 
 
 
+
+  // ---------- savings goals ----------
+
+  function cleanGoals(g) {
+    g = g || {};
+    var isoRe = /^\d{4}-\d{2}-\d{2}$/;
+    var items = (Array.isArray(g.items) ? g.items : []).map(function (i) {
+      var target = Number(i && i.target);
+      if (!i || !(target > 0)) return null;
+      var item = {
+        id: String(i.id || newId()),
+        name: String(i.name || '').trim() || 'Goal',
+        target: Math.round(target * 100) / 100,
+        deadline: isoRe.test(String(i.deadline || '')) ? i.deadline : '',
+        created: isoRe.test(String(i.created || '')) ? i.created : isoDay(new Date()),
+        withdrawn: (Array.isArray(i.withdrawn) ? i.withdrawn : []).map(function (w) {
+          var amount = Number(w && w.amount);
+          if (!(amount > 0)) return null;
+          return { id: String(w.id || newId()), amount: Math.round(amount * 100) / 100, date: isoRe.test(String(w.date || '')) ? w.date : isoDay(new Date()), note: String(w.note || ''),
+            grossAt: Math.max(0, Number(w.grossAt) || 0), seq: Number(w.seq) || 0 };
+        }).filter(Boolean),
+        finished: null,
+        closed: (Array.isArray(i.closed) ? i.closed : []).map(function (c) {
+          return c ? { grossAt: Math.max(0, Number(c.grossAt) || 0), seq: Number(c.seq) || 0, reGrossAt: Math.max(0, Number(c.reGrossAt) || 0), reSeq: Number(c.reSeq) || 0 } : null;
+        }).filter(Boolean)
+      };
+      if (i.finished && isoRe.test(String(i.finished.date || ''))) {
+        item.finished = { date: i.finished.date, used: Math.max(0, Math.round((Number(i.finished.used) || 0) * 100) / 100),
+          grossAt: Math.max(0, Number(i.finished.grossAt) || 0), seq: Number(i.finished.seq) || 0 };
+      }
+      return item;
+    }).filter(Boolean);
+    var mode = g.mode === 'even' ? 'even' : 'priority';
+    var log = (Array.isArray(g.modeLog) ? g.modeLog : []).map(function (m) {
+      return m ? { at: Math.max(0, Number(m.at) || 0), seq: Number(m.seq) || 0, mode: m.mode === 'even' ? 'even' : 'priority' } : null;
+    }).filter(Boolean);
+    // older backups had a single mode for everything
+    var base = (g.baseMode === 'even' || g.baseMode === 'priority') ? g.baseMode : mode;
+    if (log.length) mode = log.slice().sort(function (a, b) { return (a.at - b.at) || (a.seq - b.seq); }).pop().mode;
+    var anchor = null;
+    if (g.anchor && typeof g.anchor === 'object' && g.anchor.bal && typeof g.anchor.bal === 'object') {
+      anchor = { at: Math.max(0, Number(g.anchor.at) || 0), seq: Number(g.anchor.seq) || 0, mode: g.anchor.mode === 'even' ? 'even' : 'priority', bal: {}, alive: {} };
+      items.forEach(function (it) {
+        if (g.anchor.bal[it.id] !== undefined) anchor.bal[it.id] = Math.max(0, Number(g.anchor.bal[it.id]) || 0);
+        if (g.anchor.alive && g.anchor.alive[it.id] === false) anchor.alive[it.id] = false;
+      });
+    }
+    return { mode: mode, baseMode: base, modeLog: log, anchor: anchor, since: isoRe.test(String(g.since || '')) ? g.since : '', seq: Number(g.seq) || 0, items: items };
+  }
+
+  function goalsGross() {
+    var since = state.goals.since ? parseDay(state.goals.since) : null;
+    var gross = 0;
+    state.entries.forEach(function (e) {
+      if (isSavings(e.category) && (!since || new Date(e.date) >= since)) gross += e.amount;
+    });
+    return gross;
+  }
+
+  function round2(n) { return Math.round(n * 100) / 100; }
+  function withdrawnSum(item) { return item.withdrawn.reduce(function (a, w) { return a + w.amount; }, 0); }
+
+  function savingsCategoryName() {
+    var found = state.categories.filter(function (c) { return !c.archived && isSavings(c.name); })[0];
+    return found ? found.name : null;
+  }
+
+  /** Everything the Goals page needs: how the saved money is shared, and where each goal stands. */
+  function goalsView(now) {
+    now = now || new Date();
+    var today = midnight(now);
+    var g = state.goals;
+    var gross = goalsGross();
+    var active = g.items.filter(function (i) { return !i.finished; });
+    var finished = g.items.filter(function (i) { return i.finished; });
+    // Share the saved money out in the order things happened, so a withdrawal only changes its own goal.
+    var items = g.items;
+    var an = g.anchor;
+    var curMode = an ? an.mode : g.baseMode;
+    var bal = items.map(function (it) { return an && an.bal[it.id] !== undefined ? an.bal[it.id] : 0; });
+    var alive = items.map(function (it) { return !(an && an.alive[it.id] === false); });
+    function distribute(inc) {
+      var rem = inc;
+      if (!(rem > 0.004)) return;
+      var open = [];
+      items.forEach(function (it, k) { if (alive[k] && it.target - bal[k] > 0.004) open.push(k); });
+      if (curMode === 'even') {
+        while (open.length && rem > 0.004) {
+          var share = rem / open.length;
+          var capped = open.filter(function (k) { return items[k].target - bal[k] <= share + 1e-9; });
+          if (!capped.length) { open.forEach(function (k) { bal[k] += share; }); rem = 0; break; }
+          capped.forEach(function (k) { var room = items[k].target - bal[k]; bal[k] += room; rem -= room; });
+          open = open.filter(function (k) { return capped.indexOf(k) < 0; });
+        }
+      } else {
+        open.forEach(function (k) {
+          var put = Math.min(items[k].target - bal[k], rem);
+          bal[k] += put; rem -= put;
+        });
+      }
+    }
+    var events = [];
+    g.modeLog.forEach(function (m) { events.push({ at: m.at, seq: m.seq, mode: m.mode }); });
+    items.forEach(function (it, k) {
+      it.withdrawn.forEach(function (w) { events.push({ at: w.grossAt, seq: w.seq, k: k, amount: w.amount }); });
+      (it.closed || []).forEach(function (c) {
+        events.push({ at: c.grossAt, seq: c.seq, k: k, done: true });
+        events.push({ at: c.reGrossAt, seq: c.reSeq, k: k, reopen: true });
+      });
+      if (it.finished) events.push({ at: it.finished.grossAt, seq: it.finished.seq, k: k, done: true });
+    });
+    if (an) events = events.filter(function (ev) { return ev.seq > an.seq; });
+    events.sort(function (x, y) { return (x.at - y.at) || (x.seq - y.seq); });
+    var prev = an ? an.at : 0;
+    events.forEach(function (ev) {
+      var upTo = Math.min(ev.at, gross);
+      if (upTo > prev) { distribute(upTo - prev); prev = upTo; }
+      if (ev.mode) curMode = ev.mode;
+      else if (ev.reopen) alive[ev.k] = true;
+      else if (ev.done) alive[ev.k] = false;
+      else bal[ev.k] = Math.max(0, bal[ev.k] - ev.amount);
+    });
+    distribute(gross - prev);
+    var alloc = [], wsum = [];
+    active.forEach(function (it) { var k = items.indexOf(it); alloc.push(bal[k]); wsum.push(0); });
+    var DAY = 86400000;
+    var list = active.map(function (i, k) {
+      var w = withdrawnSum(i);
+      var balance = round2(Math.max(0, alloc[k]));
+      var reached = balance >= i.target - 0.005;
+      var pct = Math.min(100, Math.floor(balance / i.target * 100));
+      var st, label;
+      var deadline = i.deadline ? parseDay(i.deadline) : null;
+      var needPerMonth = null;
+      if (reached) { st = 'reached'; label = 'Goal reached'; }
+      else if (deadline) {
+        if (today > deadline) { st = 'red'; label = 'Past deadline'; }
+        else {
+          var start = parseDay(i.created);
+          var span = deadline - start;
+          var expected = span > 0 ? Math.min(1, Math.max(0, (today - start) / span)) : 1;
+          var actual = balance / i.target;
+          var ratio = expected < 0.03 ? 1 : actual / expected;
+          if (ratio >= 0.9) { st = 'green'; label = 'On track'; }
+          else if (ratio >= 0.6) { st = 'yellow'; label = 'A bit behind'; }
+          else { st = 'red'; label = 'Behind'; }
+          var monthsLeft = Math.max(1, Math.ceil((deadline - today) / DAY / 30.44));
+          needPerMonth = (i.target - balance) / monthsLeft;
+        }
+      } else if (balance > 0) { st = 'green'; label = 'Saving'; }
+      else { st = 'yellow'; label = 'Waiting'; }
+      return { id: i.id, name: i.name, target: i.target, deadline: i.deadline, created: i.created, balance: balance, pct: pct,
+        reached: reached, status: st, label: label, needPerMonth: needPerMonth, withdrawn: round2(w), rank: k + 1 };
+    });
+    return {
+      mode: g.mode, since: g.since, hasGoals: g.items.length > 0,
+      saved: round2(gross), inGoals: round2(list.reduce(function (a, i) { return a + i.balance; }, 0)),
+      active: list, finished: finished.map(function (i) { return { id: i.id, name: i.name, used: i.finished.used, date: i.finished.date, target: i.target }; }),
+      savingsName: savingsCategoryName()
+    };
+  }
+
+  /** Locks in how the saved money is split right now, so later edits only affect savings added afterwards. */
+  function freezeGoals() {
+    var g = state.goals;
+    var view = goalsView(new Date());
+    var bal = {}, alive = {};
+    view.active.forEach(function (r) { bal[r.id] = r.balance; });
+    g.items.forEach(function (it) { if (it.finished) { bal[it.id] = it.finished.used; alive[it.id] = false; } });
+    g.seq = (g.seq || 0) + 1;
+    g.anchor = { at: goalsGross(), seq: g.seq, mode: g.mode, bal: bal, alive: alive };
+  }
+
+  function checkGoal(f) {
+    var name = String(f.name || '').trim();
+    if (!name) return 'name';
+    var target = typeof f.target === 'number' ? f.target : parseAmount(f.target);
+    if (target === null || !(target > 0)) return 'target';
+    if (f.deadline) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(f.deadline) || parseDay(f.deadline) <= midnight(new Date())) return 'deadline';
+    }
+    return null;
+  }
+
+  function addGoal(f) {
+    var bad = checkGoal(f);
+    if (bad) return { ok: false, error: bad };
+    var g = state.goals;
+    if (!g.since) g.since = isoDay(new Date());
+    freezeGoals();
+    g.items.push({ id: newId(), name: String(f.name).trim(), target: round2(typeof f.target === 'number' ? f.target : parseAmount(f.target)),
+      deadline: f.deadline || '', created: isoDay(new Date()), withdrawn: [], finished: null, closed: [] });
+    save();
+    return { ok: true };
+  }
+
+  function findGoal(id) { return state.goals.items.filter(function (i) { return i.id === id; })[0] || null; }
+
+  function updateGoal(id, f) {
+    var item = findGoal(id);
+    if (!item) return { ok: false, error: 'missing' };
+    var bad = checkGoal(f);
+    // keep an old deadline that has already passed untouched
+    if (bad === 'deadline' && f.deadline === item.deadline) bad = null;
+    if (bad) return { ok: false, error: bad };
+    var newTarget = round2(typeof f.target === 'number' ? f.target : parseAmount(f.target));
+    if (newTarget !== item.target) freezeGoals();
+    item.name = String(f.name).trim();
+    item.target = newTarget;
+    item.deadline = f.deadline || '';
+    save();
+    return { ok: true };
+  }
+
+  function deleteGoal(id) {
+    freezeGoals();
+    state.goals.items = state.goals.items.filter(function (i) { return i.id !== id; });
+    save();
+  }
+
+  function moveGoal(id, dir) {
+    var items = state.goals.items;
+    var order = items.map(function (_, k) { return k; }).filter(function (k) { return !items[k].finished; });
+    var pos = order.filter(function (k) { return items[k].id === id; })[0];
+    if (pos === undefined) return;
+    var at = order.indexOf(pos);
+    var to = at + (dir < 0 ? -1 : 1);
+    if (to < 0 || to >= order.length) return;
+    freezeGoals();
+    var tmp = items[order[at]]; items[order[at]] = items[order[to]]; items[order[to]] = tmp;
+    save();
+  }
+
+  /** From now on, new savings follow this rule. Savings already shared out stay where they are. */
+  function setGoalMode(mode) {
+    mode = mode === 'even' ? 'even' : 'priority';
+    var g = state.goals;
+    if (g.mode === mode) return;
+    freezeGoals();
+    g.anchor.mode = mode;
+    g.mode = mode;
+    save();
+  }
+
+  function setGoalsSince(iso) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(iso))) return false;
+    var before = goalsGross();
+    freezeGoals();
+    state.goals.since = iso;
+    var shift = goalsGross() - before;
+    state.goals.anchor.at = Math.max(0, state.goals.anchor.at + shift);
+    if (shift) {
+      state.goals.modeLog.forEach(function (m) { m.at = Math.max(0, m.at + shift); });
+      state.goals.items.forEach(function (it) {
+        it.withdrawn.forEach(function (w) { w.grossAt = Math.max(0, w.grossAt + shift); });
+        (it.closed || []).forEach(function (c) { c.grossAt = Math.max(0, c.grossAt + shift); c.reGrossAt = Math.max(0, c.reGrossAt + shift); });
+        if (it.finished) it.finished.grossAt = Math.max(0, it.finished.grossAt + shift);
+      });
+    }
+    save(); return true;
+  }
+
+  function withdrawFromGoal(id, amount, note) {
+    var item = findGoal(id);
+    var view = goalsView(new Date());
+    var row = view.active.filter(function (i) { return i.id === id; })[0];
+    if (!item || !row) return { ok: false, error: 'missing' };
+    if (!(amount > 0)) return { ok: false, error: 'amount' };
+    if (amount > row.balance + 0.005) return { ok: false, error: 'toomuch' };
+    state.goals.seq = (state.goals.seq || 0) + 1;
+    item.withdrawn.push({ id: newId(), amount: round2(amount), date: isoDay(new Date()), note: String(note || '').trim(), grossAt: goalsGross(), seq: state.goals.seq });
+    save();
+    return { ok: true };
+  }
+
+  function finishGoal(id) {
+    var item = findGoal(id);
+    var row = goalsView(new Date()).active.filter(function (i) { return i.id === id; })[0];
+    if (!item || !row) return false;
+    state.goals.seq = (state.goals.seq || 0) + 1;
+    item.finished = { date: isoDay(new Date()), used: row.balance, grossAt: goalsGross(), seq: state.goals.seq };
+    save();
+    return true;
+  }
+
+  /** Brings a finished goal back with the same money it had when you finished it, in its old place. */
+  function reopenGoal(id) {
+    var item = findGoal(id);
+    if (!item || !item.finished) return;
+    state.goals.seq = (state.goals.seq || 0) + 1;
+    item.closed = item.closed || [];
+    item.closed.push({ grossAt: item.finished.grossAt, seq: item.finished.seq, reGrossAt: goalsGross(), reSeq: state.goals.seq });
+    item.finished = null;
+    save();
+  }
+
+  /** Logs money you moved to savings as a normal entry, so it counts in the period's spending. */
+  function addToSavings(amount, name) {
+    var cat = savingsCategoryName();
+    if (!cat || !(amount > 0)) return null;
+    return addEntry({ category: cat, amount: round2(amount), date: new Date(), name: name || null });
+  }
+
   // ---------- heads-up box on Trends ----------
 
   /** The last 7 days (everyday spending only) and any category that is over budget or running high. */
@@ -1302,6 +1607,18 @@
     monthKey: monthKey,
     periodRange: periodRange,
     payInfo: payInfo,
+    goalsView: goalsView,
+    addGoal: addGoal,
+    updateGoal: updateGoal,
+    deleteGoal: deleteGoal,
+    moveGoal: moveGoal,
+    setGoalMode: setGoalMode,
+    setGoalsSince: setGoalsSince,
+    withdrawFromGoal: withdrawFromGoal,
+    finishGoal: finishGoal,
+    reopenGoal: reopenGoal,
+    addToSavings: addToSavings,
+    checkGoal: checkGoal,
     headsUp: headsUp,
     setPay: setPay,
     markTourSeen: markTourSeen,

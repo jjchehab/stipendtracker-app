@@ -10,6 +10,8 @@
 
   var PALETTE = ['#72A5F7', '#C79BFF', '#5ED6E8', '#A8B4FF', '#40C8BE', '#E6A0FF', '#8CD2FF', '#B478F0', '#CDC8EB', '#BEEBF5'];
 
+  var APP_VERSION = '18'; // keep equal to the number in sw.js
+
   var ui = {
     screen: { name: 'home', month: null, category: null },
     showCategories: true,
@@ -29,6 +31,7 @@
     menuOpen: false,
     edit: null,
     periodMsg: '',
+    goalsMsg: '', goalForm: null, wd: null, fin: null, gs: null, as: null,
     rec: { category: '', amount: '', name: '', day: 1 },
     recMsg: '',
     trendSel: null,
@@ -927,8 +930,9 @@
     var inHistory = sc.name === 'history' || sc.name === 'month';
     var html = '<div class="logo"><b>Stipend</b>Tracker</div>' +
       '<button class="nav' + (sc.name === 'home' ? ' active' : '') + '" data-action="go-home">Home</button>' +
-      '<button class="nav' + (inHistory ? ' active' : '') + '" data-action="go-history">Budget History</button>' +
       '<button class="nav' + (sc.name === 'trends' ? ' active' : '') + '" data-action="go-trends">Trends</button>' +
+      '<button class="nav' + (sc.name === 'goals' ? ' active' : '') + '" data-action="go-goals">Goals</button>' +
+      '<button class="nav' + (inHistory ? ' active' : '') + '" data-action="go-history">Budget History</button>' +
       '<button class="nav" data-action="toggle-cats">Spending by Category<span class="chev">' + (ui.showCategories ? '▲' : '▼') + '</span></button>';
     if (ui.showCategories) {
       S.sidebarItems().forEach(function (item) {
@@ -1118,6 +1122,7 @@
       '<button class="pill small" data-action="export-csv-all">Everything</button></div></div>' +
       installCard() +
       '<div class="card stack-sm"><h3>Reset</h3>' + resetBlock + '</div>' +
+      '<div class="muted small" style="text-align:center">' + esc(T('StipendTracker version {n}', { n: APP_VERSION })) + '</div>' +
       '<div class="modal-actions"><button class="pill filled" data-action="close-modal">Done</button></div></div></div>';
   }
 
@@ -1738,6 +1743,230 @@
     return true;
   }
 
+  // ---------- goals ----------
+
+  function isoDayText(iso) {
+    var p = String(iso).split('-');
+    return new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2])).toLocaleDateString(I18N.loc(), { month: 'short', day: 'numeric', year: 'numeric' });
+  }
+
+  function goalNote(gl, v) {
+    var even = v.mode === 'even';
+    if (gl.reached) return T('You have reached this goal! Press Finished once you have used the money. Anything extra moves on to your next goal.');
+    var parts = [];
+    if (gl.deadline) {
+      parts.push(gl.needPerMonth === null ? T('Deadline passed on {date}', { date: isoDayText(gl.deadline) })
+        : T('By {date} · about {amount} a month to get there', { date: isoDayText(gl.deadline), amount: money(gl.needPerMonth) }));
+    } else {
+      parts.push(T('No deadline'));
+      if (!even && gl.balance === 0 && gl.rank > 1) parts.push(T('gets savings once the goals above are full'));
+    }
+    if (even) parts.push(T('Even share of your savings'));
+    if (gl.withdrawn > 0) parts.push(T('{amount} withdrawn', { amount: money(gl.withdrawn) }));
+    return parts.join(' · ');
+  }
+
+  function goalCard(gl, v, last) {
+    var even = v.mode === 'even';
+    var cls = (gl.reached || gl.status === 'green') ? 'green' : (gl.status === 'yellow' ? 'yellow' : 'red');
+    var barCls = gl.reached ? 'green' : cls;
+    var id = ' data-id="' + esc(gl.id) + '"';
+    return '<div class="card stack-sm goal">' +
+      '<div class="goal-top">' + (even ? '' : '<div class="goal-rank">' + gl.rank + '</div>') +
+      '<div class="goal-name" translate="no">' + esc(gl.name) + '</div>' +
+      '<span class="chip small ' + cls + '">' + esc(T(gl.label)) + (gl.reached ? ' 🎉' : '') + '</span></div>' +
+      '<div class="bar goal-bar"><div class="fill ' + barCls + '" style="width:' + gl.pct + '%"></div></div>' +
+      '<div class="goal-nums"><div><span class="goal-bal">' + esc(money(gl.balance)) + '</span> <span class="muted">' +
+      esc(T('of {amount}', { amount: money(gl.target) })) + '</span></div><div class="muted">' + gl.pct + '%</div></div>' +
+      '<div class="muted small">' + esc(goalNote(gl, v)) + '</div>' +
+      '<div class="goal-btns">' +
+      (even ? '' : '<button class="pill small"' + id + ' data-action="goal-up" aria-label="' + esc(T('Move up')) + '"' + (gl.rank === 1 ? ' disabled' : '') + '>▲</button>' +
+        '<button class="pill small"' + id + ' data-action="goal-down" aria-label="' + esc(T('Move down')) + '"' + (last ? ' disabled' : '') + '>▼</button>') +
+      '<span class="grow"></span>' +
+      '<button class="pill small"' + id + ' data-action="goal-edit">✎ ' + esc(T('Edit')) + '</button>' +
+      '<button class="pill small"' + id + ' data-action="goal-withdraw"' + (gl.balance <= 0 ? ' disabled' : '') + '>' + esc(T('Withdraw')) + '</button>' +
+      '<button class="pill small' + (gl.reached ? ' filled' : '') + '"' + id + ' data-action="goal-finish">' + esc(T('Finished')) + ' ✓</button>' +
+      '</div></div>';
+  }
+
+  function renderGoals() {
+    var v = S.goalsView(new Date());
+    var html = '<div class="stack">' + pageHead('Savings', 'Goals', 'Money you put into Savings fills your goals.',
+      '<button class="pill filled" data-action="goal-add">＋ ' + esc(T('Add savings goal')) + '</button>');
+    if (!v.hasGoals) {
+      html += '<div class="card stack-sm goal-empty"><div class="goal-emoji">🎯</div><h3>Save for something specific</h3>' +
+        '<div class="muted">A trip, a laptop, an emergency fund. Add a goal, then put money into the Savings category and watch it fill.</div>' +
+        '<div><button class="pill filled" data-action="goal-add">＋ ' + esc(T('Add savings goal')) + '</button></div></div></div>';
+      return html;
+    }
+    html += '<div class="card stack-sm"><h3>How should your savings be shared?</h3>' +
+      '<select data-goal-mode style="width:260px" aria-label="' + esc(T('How should your savings be shared?')) + '">' +
+      '<option value="priority"' + (v.mode === 'priority' ? ' selected' : '') + '>' + esc(T('In priority order')) + '</option>' +
+      '<option value="even"' + (v.mode === 'even' ? ' selected' : '') + '>' + esc(T('Evenly between goals')) + '</option></select>' +
+      '<div class="muted small">' + esc(v.mode === 'priority'
+        ? T('The goal at the top fills first. When it is full, savings move on to the next one. Use ▲ ▼ to change the order.')
+        : T('Every goal gets an equal share. If a goal is full, its share is spread across the others.')) + ' ' + T('Changing this only affects savings you add from now on.') + '</div>' +
+      '<div class="hr"></div>' +
+      '<div class="goal-pool"><div class="muted small">' + esc(T('Counting Savings entries since')) + ' <b>' + esc(isoDayText(v.since)) + '</b> ' +
+      '<button class="linkbtn" data-action="goal-since">' + esc(T('change')) + '</button></div>' +
+      '<div><b>' + esc(money(v.saved)) + '</b> <span class="muted small">' + esc(T('saved · {amount} in goals', { amount: money(v.inGoals) })) + '</span></div></div>' +
+      '<div class="edit-row"><button class="pill small" data-action="goal-addsave"' + (v.savingsName ? '' : ' disabled') + '>＋ ' + esc(T('Add to savings')) + '</button>' +
+      '<span class="muted small">' + esc(v.savingsName ? ui.goalsMsg : T('There is no Savings category. Add or restore one in Settings to use this.')) + '</span></div></div>';
+    v.active.forEach(function (gl, i) { html += goalCard(gl, v, i === v.active.length - 1); });
+    if (v.finished.length) {
+      html += '<div class="card stack-sm"><h3>Finished goals</h3>' + v.finished.map(function (f) {
+        return '<div class="edit-row"><span class="grow"><b translate="no">' + esc(f.name) + '</b> <span class="muted small">' +
+          esc(T('{amount} · finished {date}', { amount: money(f.used), date: isoDayText(f.date) })) + '</span></span>' +
+          '<button class="pill small" data-action="goal-reopen" data-id="' + esc(f.id) + '">' + esc(T('Reopen')) + '</button>' +
+          '<button class="pill small" data-action="goal-remove" data-id="' + esc(f.id) + '">' + esc(T('Delete')) + '</button></div>';
+      }).join('') + '</div>';
+    }
+    return html + '</div>';
+  }
+
+  function goalHint(f, currentBalance) {
+    var target = S.parseAmount(f.target || '');
+    if (!(target > 0) || !f.deadline) return '';
+    var p = f.deadline.split('-');
+    var d = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]));
+    var today = new Date(); today = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    if (!(d > today)) return '';
+    var months = Math.max(1, Math.ceil((d - today) / 86400000 / 30.44));
+    var rest = target - (currentBalance || 0);
+    if (rest <= 0) return '';
+    return T('To reach it by {date} you would need to save about {amount} a month.', { date: isoDayText(f.deadline), amount: money(rest / months) });
+  }
+
+  function goalField(label, inner, hint, hintId) {
+    return '<div class="stack-sm" style="gap:6px"><label class="label" style="margin:0">' + label + '</label>' + inner +
+      (hint !== undefined ? '<div class="muted small"' + (hintId ? ' id="' + hintId + '"' : '') + '>' + esc(hint) + '</div>' : '') + '</div>';
+  }
+
+  function renderGoalModal() {
+    var k = ui.modal;
+    var body = '', actions = '', title = '';
+    if (k === 'goal') {
+      var f = ui.goalForm;
+      var cur = 0;
+      if (f.id) { var row = S.goalsView(new Date()).active.filter(function (g) { return g.id === f.id; })[0]; if (row) cur = row.balance; }
+      title = f.id ? T('Edit savings goal') : T('Add savings goal');
+      body = goalField(esc(T('Name')), '<input type="text" data-goal="name" data-enter="goal-save" value="' + esc(f.name) + '" placeholder="' + esc(T('e.g. Trip to Lisbon')) + '">') +
+        goalField(esc(T('Target amount')) + ' (' + esc(S.state.currency) + ')', '<input type="text" inputmode="decimal" data-goal="target" data-enter="goal-save" value="' + esc(f.target) + '">') +
+        goalField(esc(T('Deadline')) + ' <span class="muted small" style="text-transform:none;letter-spacing:0">(' + esc(T('optional')) + ')</span>',
+          '<input type="date" data-goal="deadline" value="' + esc(f.deadline) + '">', goalHint(f, cur), 'goal-hint') +
+        (f.error ? '<div class="small" style="color:var(--yellow)">' + esc(f.error) + '</div>' : '');
+      actions = (f.id ? '<button class="pill" data-action="goal-delete" data-id="' + esc(f.id) + '">' + esc(f.confirmDel ? T('Tap again to delete') : T('Delete goal')) + '</button><span class="grow"></span>' : '') +
+        '<button class="pill" data-action="close-modal">' + esc(T('Cancel')) + '</button><button class="pill filled" data-action="goal-save">' + esc(T('Save goal')) + '</button>';
+    } else if (k === 'withdraw') {
+      var w = ui.wd;
+      title = T('Withdraw from “{name}”', { name: w.name });
+      body = '<div class="card stack-sm"><div class="sum-line"><span>' + esc(T('Balance in this goal')) + '</span><span><b>' + esc(money(w.balance)) + '</b></span></div></div>' +
+        goalField(esc(T('Amount to take out')) + ' (' + esc(S.state.currency) + ')', '<input type="text" inputmode="decimal" data-wd="amount" data-enter="wd-save" value="' + esc(w.amount) + '">') +
+        goalField(esc(T('What was it for?')) + ' <span class="muted small" style="text-transform:none;letter-spacing:0">(' + esc(T('optional')) + ')</span>', '<input type="text" data-wd="note" data-enter="wd-save" value="' + esc(w.note) + '">',
+          T('Taking money out only changes this goal. It does not change your budget. New savings top this goal back up first.')) +
+        (w.error ? '<div class="small" style="color:var(--yellow)">' + esc(w.error) + '</div>' : '');
+      actions = '<button class="pill" data-action="close-modal">' + esc(T('Cancel')) + '</button><button class="pill filled" data-action="wd-save">' + esc(T('Withdraw')) + '</button>';
+    } else if (k === 'finish') {
+      title = T('Mark as finished?');
+      body = '<div class="muted">' + esc(T('“{name}” moves to Finished goals and its {amount} counts as used.', { name: ui.fin.name, amount: money(ui.fin.balance) })) + '<br><br>' +
+        esc(T('Anything extra you saved moves on to your next goal. You can reopen it later if you change your mind.')) + '</div>';
+      actions = '<button class="pill" data-action="close-modal">' + esc(T('Cancel')) + '</button><button class="pill filled" data-action="fin-save">' + esc(T('Finished')) + ' ✓</button>';
+    } else if (k === 'gsince') {
+      title = T('Count savings from');
+      body = goalField(esc(T('Date')), '<input type="date" data-gs="value" value="' + esc(ui.gs.value) + '">',
+        T('Savings entries from this day on go into your goals. Earlier ones are ignored.')) +
+        (ui.gs.error ? '<div class="small" style="color:var(--yellow)">' + esc(ui.gs.error) + '</div>' : '');
+      actions = '<button class="pill" data-action="close-modal">' + esc(T('Cancel')) + '</button><button class="pill filled" data-action="gs-save">' + esc(T('Save')) + '</button>';
+    } else if (k === 'addsave') {
+      title = T('Add to savings');
+      body = goalField(esc(T('Amount')) + ' (' + esc(S.state.currency) + ')', '<input type="text" inputmode="decimal" data-as="amount" data-enter="as-save" value="' + esc(ui.as.amount) + '">',
+        T('This is logged as a Savings entry for today, so it counts in this period’s total spending.')) +
+        (ui.as.error ? '<div class="small" style="color:var(--yellow)">' + esc(ui.as.error) + '</div>' : '');
+      actions = '<button class="pill" data-action="close-modal">' + esc(T('Cancel')) + '</button><button class="pill filled" data-action="as-save">' + esc(T('Add')) + '</button>';
+    }
+    return '<div class="overlay"><div class="modal narrow"><h2>' + esc(title) + '</h2>' + body + '<div class="modal-actions">' + actions + '</div></div></div>';
+  }
+
+  function openGoalModal(kind) {
+    ui.modal = kind;
+    render();
+    var first = document.querySelector('.modal input');
+    if (first) first.focus();
+  }
+
+  function goalAction(action, el) {
+    var id = el ? el.getAttribute('data-id') : null;
+    var view = S.goalsView(new Date());
+    var gl = id ? view.active.filter(function (g) { return g.id === id; })[0] : null;
+    switch (action) {
+      case 'goal-add': ui.goalForm = { id: null, name: '', target: '', deadline: '', error: '', confirmDel: false }; openGoalModal('goal'); break;
+      case 'goal-edit':
+        if (!gl) return;
+        ui.goalForm = { id: gl.id, name: gl.name, target: String(gl.target), deadline: gl.deadline, error: '', confirmDel: false };
+        openGoalModal('goal'); break;
+      case 'goal-save': {
+        var f = ui.goalForm;
+        var data = { name: f.name, target: f.target, deadline: f.deadline };
+        var res = f.id ? S.updateGoal(f.id, data) : S.addGoal(data);
+        if (!res.ok) {
+          f.error = res.error === 'name' ? T('Give your goal a name.') : res.error === 'target' ? T('Type a target amount above zero.') : T('Pick a deadline in the future, or leave it empty.');
+          render();
+        } else { ui.modal = null; render(); }
+        break;
+      }
+      case 'goal-delete':
+        if (!ui.goalForm.confirmDel) { ui.goalForm.confirmDel = true; render(); }
+        else { S.deleteGoal(ui.goalForm.id); ui.modal = null; render(); }
+        break;
+      case 'goal-up': S.moveGoal(id, -1); render(); break;
+      case 'goal-down': S.moveGoal(id, 1); render(); break;
+      case 'goal-withdraw':
+        if (!gl) return;
+        ui.wd = { id: gl.id, name: gl.name, balance: gl.balance, amount: '', note: '', error: '' };
+        openGoalModal('withdraw'); break;
+      case 'wd-save': {
+        var amount = S.parseAmount(ui.wd.amount);
+        var r = S.withdrawFromGoal(ui.wd.id, amount, ui.wd.note);
+        if (!r.ok) {
+          ui.wd.error = r.error === 'toomuch' ? T('That is more than this goal holds ({balance}).', { balance: money(ui.wd.balance) }) : T('Type an amount first.');
+          render();
+        } else { ui.modal = null; render(); }
+        break;
+      }
+      case 'goal-finish':
+        if (!gl) return;
+        ui.fin = { id: gl.id, name: gl.name, balance: gl.balance };
+        openGoalModal('finish'); break;
+      case 'fin-save': S.finishGoal(ui.fin.id); ui.modal = null; render(); break;
+      case 'goal-reopen': S.reopenGoal(id); render(); break;
+      case 'goal-remove': S.deleteGoal(id); render(); break;
+      case 'goal-since': ui.gs = { value: view.since, error: '' }; openGoalModal('gsince'); break;
+      case 'gs-save':
+        if (!S.setGoalsSince(ui.gs.value)) { ui.gs.error = T('Pick a valid date.'); render(); }
+        else { ui.modal = null; render(); }
+        break;
+      case 'goal-addsave': ui.as = { amount: '', error: '' }; openGoalModal('addsave'); break;
+      case 'as-save': {
+        var amt = S.parseAmount(ui.as.amount);
+        if (!(amt > 0)) { ui.as.error = T('Type an amount first.'); render(); break; }
+        S.addToSavings(amt, T('Added to savings'));
+        ui.goalsMsg = T('Added {amount} to Savings.', { amount: money(amt) });
+        ui.modal = null; render(); break;
+      }
+    }
+  }
+
+  // ---------- new version banner ----------
+
+  function showUpdateBanner() {
+    if (document.getElementById('update-banner')) return;
+    var bar = document.createElement('div');
+    bar.id = 'update-banner';
+    bar.setAttribute('role', 'status');
+    bar.innerHTML = '<span>' + esc(T('A new version is ready.')) + '</span><button data-action="reload-app">' + esc(T('Refresh')) + '</button>';
+    document.body.appendChild(bar);
+  }
+
   // ---------- first-run tour ----------
 
   var TOUR = [
@@ -1842,6 +2071,7 @@
     else if (sc.name === 'history') main = renderHistory();
     else if (sc.name === 'month') main = renderMonth();
     else if (sc.name === 'trends') main = renderTrends();
+    else if (sc.name === 'goals') main = renderGoals();
     else if (sc.category === S.BALLER) main = renderBallerLog();
     else main = renderCategory();
     var modal = '';
@@ -1850,6 +2080,7 @@
     else if (ui.modal === 'edit' && ui.edit) modal = renderEditModal();
     else if (ui.modal === 'import' && ui.review) modal = renderImportModal();
     else if (ui.modal === 'csvmap' && ui.csv) modal = renderCsvModal();
+    else if (['goal', 'withdraw', 'finish', 'gsince', 'addsave'].indexOf(ui.modal) >= 0) modal = renderGoalModal();
     app.innerHTML = '<div class="shell' + (ui.menuOpen ? ' menu-open' : '') + '">' +
       '<div class="topbar"><button class="menu-btn" data-action="open-menu" aria-label="Menu">☰</button><div class="logo-sm"><b>Stipend</b>Tracker</div></div>' +
       '<div class="scrim" data-action="close-menu"></div>' +
@@ -2090,6 +2321,11 @@
       case 'add-recurring': addRecurringFromForm(); break;
       case 'delete-recurring': S.removeRecurring(el.getAttribute('data-id')); render(); break;
       case 'go-trends': go({ name: 'trends' }); break;
+      case 'go-goals': go({ name: 'goals' }); break;
+      case 'reload-app': window.location.reload(); break;
+      case 'goal-add': case 'goal-edit': case 'goal-save': case 'goal-delete': case 'goal-up': case 'goal-down': case 'goal-withdraw': case 'wd-save':
+      case 'goal-finish': case 'fin-save': case 'goal-reopen': case 'goal-remove': case 'goal-since': case 'gs-save': case 'goal-addsave': case 'as-save':
+        goalAction(action, el); break;
       case 'cal-period': ui.calKey = el.getAttribute('data-key'); render(); break;
       case 'snooze-backup': S.snoozeBackup(); render(); break;
       case 'export-csv-all': exportCsv(null); break;
@@ -2186,6 +2422,19 @@
       ui.review.rows[Number(t.getAttribute('data-i'))].name = t.value;
       return;
     }
+    if (t.hasAttribute('data-goal') && ui.goalForm) {
+      ui.goalForm[t.getAttribute('data-goal')] = t.value;
+      var hintEl = document.getElementById('goal-hint');
+      if (hintEl) {
+        var curBal = 0;
+        if (ui.goalForm.id) { var gr = S.goalsView(new Date()).active.filter(function (g) { return g.id === ui.goalForm.id; })[0]; if (gr) curBal = gr.balance; }
+        hintEl.textContent = goalHint(ui.goalForm, curBal);
+      }
+      return;
+    }
+    if (t.hasAttribute('data-wd') && ui.wd) { ui.wd[t.getAttribute('data-wd')] = t.value; return; }
+    if (t.hasAttribute('data-gs') && ui.gs) { ui.gs.value = t.value; return; }
+    if (t.hasAttribute('data-as') && ui.as) { ui.as.amount = t.value; return; }
     if (t.hasAttribute('data-rec')) {
       ui.rec[t.getAttribute('data-rec')] = t.value;
       return;
@@ -2230,6 +2479,7 @@
 
   document.addEventListener('change', function (e) {
     var t = e.target;
+    if (t.hasAttribute && t.hasAttribute('data-goal-mode')) { S.setGoalMode(t.value); render(); return; }
     if (t.getAttribute && t.getAttribute('data-imp') && ui.review) {
       var rowIndex = Number(t.getAttribute('data-i'));
       var field = t.getAttribute('data-imp');
@@ -2383,8 +2633,17 @@
 
   // Offline support: only on a real website, not when opened as a file or inside the desktop app.
   if (isWeb && 'serviceWorker' in navigator) {
+    var hadController = !!navigator.serviceWorker.controller;
+    var swReg = null;
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      if (hadController) showUpdateBanner();
+    });
     window.addEventListener('load', function () {
-      navigator.serviceWorker.register('sw.js').catch(function () { /* offline mode just won't be available */ });
+      navigator.serviceWorker.register('sw.js').then(function (reg) { swReg = reg; }).catch(function () { /* offline mode just won't be available */ });
+    });
+    // An installed app is often only paused, not reopened, so look for a new version when it comes back.
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible' && swReg) swReg.update().catch(function () { /* offline */ });
     });
   }
 
