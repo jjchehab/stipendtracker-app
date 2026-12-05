@@ -148,6 +148,7 @@
       periodRules: DEFAULT_RULES.map(function (r) { return { from: r.from, day: r.day }; }),
       pay: { freq: 'monthly', weekday: 5, anchor: '' },
       tourSeen: false,
+      recapSeen: '',
       goals: { mode: 'priority', baseMode: 'priority', modeLog: [], since: '', seq: 0, items: [] },
       lastBackupAt: null,
       backupSnoozedUntil: null,
@@ -194,6 +195,7 @@
         };
         // Set only when the entry was paid in the other currency and converted.
         if (e.recurringId) entry.recurringId = String(e.recurringId);
+        if (e.toSavings) entry.toSavings = true;
         if (e.originalCurrency && Number(e.originalAmount) > 0 && Number(e.rate) > 0) {
           entry.originalAmount = Number(e.originalAmount);
           entry.originalCurrency = String(e.originalCurrency);
@@ -223,6 +225,7 @@
       periodRules: cleanRules(raw.periodRules),
       pay: cleanPay(raw.pay),
       tourSeen: !!raw.tourSeen,
+      recapSeen: typeof raw.recapSeen === 'string' ? raw.recapSeen : '',
       goals: cleanGoals(raw.goals),
       lastBackupAt: raw.lastBackupAt || null,
       backupSnoozedUntil: raw.backupSnoozedUntil || null,
@@ -546,6 +549,7 @@
       e.rate = entry.rate;
       if (entry.approx) e.approx = true;
     }
+    if (entry.toSavings) e.toSavings = true;
     state.entries.push(e);
     save();
     return e;
@@ -567,25 +571,47 @@
         e.rate = patch.original.rate;
       }
     }
+    rebaseGoalsAnchor();
     save();
     return true;
   }
 
   function removeEntry(id) {
     state.entries = state.entries.filter(function (e) { return e.id !== id; });
+    rebaseGoalsAnchor();
     save();
   }
 
   function removeLastEntry() {
     if (state.entries.length === 0) return null;
     var removed = state.entries.pop();
+    rebaseGoalsAnchor();
     save();
     return removed;
   }
 
-  function addDeposit(amount) {
-    state.deposits.push({ id: newId(), amount: amount, date: toISO(new Date()) });
+  function addDeposit(amount, conversion) {
+    var d = { id: newId(), amount: amount, date: toISO(new Date()) };
+    if (conversion && conversion.originalCurrency && conversion.originalAmount > 0 && conversion.rate > 0) {
+      d.originalAmount = conversion.originalAmount;
+      d.originalCurrency = conversion.originalCurrency;
+      d.rate = conversion.rate;
+      if (conversion.approx) d.approx = true;
+    }
+    state.deposits.push(d);
     save();
+  }
+
+  /** Moves money from the Baller Budget into your savings goals. It does not count in the period's spending. */
+  function addSavingsFromBaller(amount) {
+    amount = round2(amount);
+    if (!(amount > 0)) return { ok: false, reason: 'amount' };
+    if (!state.goals.items.length) return { ok: false, reason: 'nogoals' };
+    var balance = round2(ballerBalance());
+    if (amount > balance + 0.004) return { ok: false, reason: 'balance', balance: balance };
+    if (!state.goals.since) state.goals.since = isoDay(new Date());
+    addEntry({ category: BALLER, amount: amount, date: new Date(), name: null, toSavings: true });
+    return { ok: true };
   }
 
   function removeDeposit(id) {
@@ -994,7 +1020,7 @@
     var since = state.goals.since ? parseDay(state.goals.since) : null;
     var gross = 0;
     state.entries.forEach(function (e) {
-      if (isSavings(e.category) && (!since || new Date(e.date) >= since)) gross += e.amount;
+      if ((isSavings(e.category) || e.toSavings) && (!since || new Date(e.date) >= since)) gross += e.amount;
     });
     return gross;
   }
@@ -1375,11 +1401,120 @@
     }
     var st;
     if (pay.freq === 'bimonthly') {
-      st = status(used, expectedTotal(d0) + expectedTotal(d1));
+      // only months that have started count: next month's bills are not due yet
+      var exp = expectedTotal(d0) + (d1 <= today ? expectedTotal(d1) : 0);
+      st = status(used, exp);
     } else {
       st = totalStatus(now);
     }
     return { freq: pay.freq, days: days, used: used, budget: budget, label: label, status: st };
+  }
+
+
+  /** If Savings entries were deleted or lowered, move the locked-in point back so new savings still count. */
+  function rebaseGoalsAnchor() {
+    var g = state.goals;
+    if (!g || !g.anchor) return;
+    var gross = goalsGross();
+    if (gross >= g.anchor.at - 0.0001) return;
+    var delta = gross - g.anchor.at;
+    var seq = g.anchor.seq;
+    g.anchor.at = gross;
+    g.items.forEach(function (it) {
+      (it.withdrawn || []).forEach(function (w) { if (w.seq > seq) w.grossAt = Math.max(0, w.grossAt + delta); });
+      if (it.finished && it.finished.seq > seq) it.finished.grossAt = Math.max(0, it.finished.grossAt + delta);
+      (it.closed || []).forEach(function (c) {
+        if (c.seq > seq) c.grossAt = Math.max(0, c.grossAt + delta);
+        if (c.reSeq > seq) c.reGrossAt = Math.max(0, c.reGrossAt + delta);
+      });
+    });
+  }
+
+  /** How much more money the goals hold than your Savings entries can account for (0 when it adds up). */
+  function goalsExcess() {
+    var g = state.goals;
+    if (!g || !g.items.length) return 0;
+    var held = goalsView(new Date()).active.reduce(function (a, r) { return a + r.balance; }, 0);
+    var possible = goalsGross();
+    g.items.forEach(function (it) {
+      (it.withdrawn || []).forEach(function (w) { possible -= w.amount; });
+      if (it.finished) possible -= it.finished.used;
+    });
+    var ex = round2(held - Math.max(possible, 0));
+    return ex > 0.005 ? ex : 0;
+  }
+
+  /** Takes the extra money out of the goals, starting from the bottom of the list. */
+  function fixGoalsExcess() {
+    var ex = goalsExcess();
+    if (!ex) return 0;
+    freezeGoals();
+    var an = state.goals.anchor, left = ex;
+    for (var i = state.goals.items.length - 1; i >= 0 && left > 0.004; i--) {
+      var it = state.goals.items[i];
+      if (it.finished) continue;
+      var b = an.bal[it.id] || 0, take = Math.min(b, left);
+      an.bal[it.id] = b - take;
+      left -= take;
+    }
+    save();
+    return ex;
+  }
+
+  // ---------- month-end recap ----------
+
+  /** The numbers for one finished month (or period). */
+  function recap(month) {
+    var key = periodRange(month).key;
+    var spent = totalSpent(month), budget = totalBudget(month);
+    var rs = rows(month);
+    var best = null;
+    rs.forEach(function (r) {
+      if (!r.isFixedBill && !isSavings(r.name) && r.spent > 0 && (!best || r.spent > best.spent)) best = { name: r.name, spent: r.spent, budget: r.budget };
+    });
+    var earlier = historyMonths().filter(function (m) { return m.getTime() < month.getTime() && totalSpent(m) > 0; });
+    var out = { key: key, spent: round2(spent), budget: round2(budget), status: totalStatus(month), surplus: round2(budget - spent),
+      biggest: best, first: earlier.length === 0, streak: 0, change: null, goals: null };
+    if (out.first) return out;
+    var streak = 0;
+    var list = historyMonths().filter(function (m) { return m.getTime() <= month.getTime(); });
+    for (var i = 0; i < list.length; i++) {
+      if (totalSpent(list[i]) > 0 && totalSpent(list[i]) <= totalBudget(list[i]) + 0.0001) streak++; else break;
+    }
+    out.streak = streak;
+    var recent = earlier.slice(0, 3), top = null;
+    rs.forEach(function (r) {
+      if (r.isFixedBill || isSavings(r.name)) return;
+      var avg = recent.reduce(function (a, m) {
+        var row = rows(m).filter(function (x) { return x.name === r.name; })[0];
+        return a + (row ? row.spent : 0);
+      }, 0) / recent.length;
+      var diff = r.spent - avg;
+      if (Math.abs(diff) >= 5 && (!top || Math.abs(diff) > Math.abs(top.diff))) top = { name: r.name, diff: round2(diff) };
+    });
+    out.change = top;
+    if (state.goals && state.goals.items.length) {
+      var added = 0;
+      state.entries.forEach(function (e) { if (isSavings(e.category) && periodKey(new Date(e.date)) === key) added += e.amount; });
+      out.goals = { added: round2(added), items: goalsView(new Date()).active.map(function (g) { return { name: g.name, balance: g.balance, target: g.target }; }) };
+    }
+    return out;
+  }
+
+  /** The finished month whose recap should pop up now, or null. */
+  function recapDue() {
+    if (!state.hasCompletedSetup) return null;
+    var months = historyMonths();
+    if (months.length < 2) return null;
+    var prev = months[1], key = periodRange(prev).key;
+    if (state.recapSeen === key) return null;
+    var has = state.entries.some(function (e) { return e.category !== BALLER && periodKey(new Date(e.date)) === key; });
+    return has ? prev : null;
+  }
+
+  function markRecapSeen(key) {
+    state.recapSeen = String(key || '');
+    save();
   }
 
   function markTourSeen(seen) {
@@ -1618,10 +1753,16 @@
     finishGoal: finishGoal,
     reopenGoal: reopenGoal,
     addToSavings: addToSavings,
+    addSavingsFromBaller: addSavingsFromBaller,
     checkGoal: checkGoal,
     headsUp: headsUp,
     setPay: setPay,
     markTourSeen: markTourSeen,
+    recap: recap,
+    recapDue: recapDue,
+    markRecapSeen: markRecapSeen,
+    goalsExcess: goalsExcess,
+    fixGoalsExcess: fixGoalsExcess,
     payChoices: payChoices,
     cleanPay: cleanPay,
     daysIntoPeriod: daysIntoPeriod,

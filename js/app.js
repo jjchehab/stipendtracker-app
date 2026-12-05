@@ -10,7 +10,7 @@
 
   var PALETTE = ['#72A5F7', '#C79BFF', '#5ED6E8', '#A8B4FF', '#40C8BE', '#E6A0FF', '#8CD2FF', '#B478F0', '#CDC8EB', '#BEEBF5'];
 
-  var APP_VERSION = '18'; // keep equal to the number in sw.js
+  var APP_VERSION = '20'; // keep equal to the number in sw.js
 
   var ui = {
     screen: { name: 'home', month: null, category: null },
@@ -105,6 +105,45 @@
 
   function formIsForeign() {
     return formCurrency() !== S.state.currency;
+  }
+
+  // currency choice for funds added to the Baller Budget
+  function ballerCurrency() {
+    return CURRENCIES.indexOf(ui.ballerCur) >= 0 ? ui.ballerCur : S.state.currency;
+  }
+  function ballerIsForeign() { return ballerCurrency() !== S.state.currency; }
+
+  function ballerHintText() {
+    if (!ballerIsForeign()) return '';
+    var from = ballerCurrency(), main = S.state.currency, r = ui.ballerRate;
+    if (!r || r.from !== from) return T('Looking up the exchange rate…');
+    if (r.failed) return T('No exchange rate is saved yet. Connect to the internet once, then try again.');
+    var line = '1 ' + from + ' = ' + main + r.rate.toFixed(4);
+    if (r.source === 'old') line = T('Offline: using the saved rate from {date} ({line}).', { date: shortDate(r.asOf), line: line });
+    else if (r.asOf) line += ' · ' + T('rate from {date}', { date: shortDate(r.asOf) });
+    var input = document.getElementById('b-add');
+    var amount = S.parseAmount(input ? input.value : '');
+    if (amount !== null && amount > 0) line += ' · ' + T('adds {amount}', { amount: main + (Math.round(Math.abs(amount) * r.rate * 100) / 100).toFixed(2) });
+    return line;
+  }
+
+  function updateBallerHint() {
+    var el = document.getElementById('b-rate-hint');
+    if (el) el.textContent = ballerHintText();
+  }
+
+  function lookupBallerRate() {
+    if (!ballerIsForeign()) { ui.ballerRate = null; updateBallerHint(); return; }
+    var from = ballerCurrency();
+    S.getRate(from, S.state.currency, new Date()).then(function (r) {
+      if (ballerCurrency() !== from) return;
+      ui.ballerRate = { from: from, rate: r.rate, asOf: r.asOf, source: r.source, failed: false };
+      updateBallerHint();
+    }).catch(function () {
+      if (ballerCurrency() !== from) return;
+      ui.ballerRate = { from: from, rate: 0, asOf: null, source: 'none', failed: true };
+      updateBallerHint();
+    });
   }
 
   function formDate() {
@@ -413,7 +452,60 @@
     }
     return '<div class="stack"><button class="back" data-action="go-history">‹ Budget History</button>' +
       pageHead(S.periodRange(month).custom ? 'Period' : 'Month', monthName(month), summary,
-        '<button class="pill" data-action="export-csv-month" data-month="' + month.getTime() + '">Export CSV</button>') + ringCard(month) + monthTable(month) + '</div>';
+        '<button class="pill" data-action="export-csv-month" data-month="' + month.getTime() + '">Export CSV</button>') +
+      (!isCurrentMonth(month) && S.totalSpent(month) > 0 ? recapCard(month) : '') + ringCard(month) + monthTable(month) + '</div>';
+  }
+
+  // ---------- month-end recap ----------
+
+  function monthWord(month) { return month.toLocaleString(I18N.loc(), { month: 'long' }); }
+
+  function recapCard(month) {
+    var r = S.recap(month), range = S.periodRange(month);
+    var tone = r.status === 'onPace' ? '' : (r.status === 'slightlyHigh' ? ' warn' : ' bad');
+    var endTxt = range.end.toLocaleDateString(I18N.loc(), { month: 'short', day: 'numeric' });
+    function tile(label, value, sub, noTr) {
+      return '<div class="stat"><div class="small muted">' + esc(T(label)) + '</div><div class="recap-val"' + (noTr ? ' translate="no"' : '') + '>' + value + '</div><div class="small muted">' + sub + '</div></div>';
+    }
+    var spentTile = tile('Spent', esc(short(r.spent)), esc(T('of {amount}', { amount: short(r.budget) })));
+    var surplusTile = tile(r.surplus >= 0 ? 'Surplus' : 'Deficit', esc(short(Math.abs(r.surplus))), esc(r.surplus >= 0 ? T('goes to your Baller Budget') : T('over your budget')));
+    var html = '<div class="card stack recap-card' + tone + '"><div class="recap-head"><div><div class="eyebrow">' + esc(T('Finished {date}', { date: endTxt })) + '</div>' +
+      '<h2>' + esc(T('{month} recap', { month: monthWord(month) })) + '</h2></div>' + chip(r.status) + '</div>';
+    if (r.first) {
+      return html + '<div class="recap-grid two">' + spentTile + surplusTile + '</div><div class="small muted">' +
+        esc(T('This is your first month, so there is nothing to compare yet. Streaks and comparisons with your usual start from next month.')) + '</div></div>';
+    }
+    var big = r.biggest ? tile('Biggest category', esc(r.biggest.name), esc(T('{spent} of {budget}', { spent: short(r.biggest.spent), budget: short(r.biggest.budget) })), true)
+      : tile('Biggest category', '—', '');
+    var streak = r.streak > 0 ? tile('Streak', esc(pl(r.streak, '{n} period', '{n} periods')), esc(T('in a row under budget')))
+      : tile('Streak', esc(T('No streak yet')), esc(T('Finish a period under budget to start one')));
+    html += '<div class="recap-grid">' + spentTile + surplusTile + big + streak + '</div>';
+    if (r.change) {
+      var up = r.change.diff > 0;
+      html += '<div class="stat recap-change"><div class="small muted">' + esc(T('Changed most vs your usual')) + '</div><div class="strong" translate="no">' + esc(r.change.name) + '</div>' +
+        '<div class="small recap-delta ' + (up ? 'up' : 'down') + '">' + esc(T(up ? '▲ {amount} more than usual' : '▼ {amount} less than usual', { amount: short(Math.abs(r.change.diff)) })) + '</div></div>';
+    }
+    if (r.goals) {
+      html += '<div class="hr"></div><div class="recap-goals"><div class="recap-goals-head"><h3>' + esc(T('Your goals today')) + '</h3><span class="small muted">' +
+        esc(T('{amount} added to savings', { amount: short(r.goals.added) })) + '</span></div>' +
+        r.goals.items.map(function (g) {
+          var pct = g.target > 0 ? Math.min(100, g.balance / g.target * 100) : 0;
+          return '<div class="recap-goal"><div class="recap-goal-top"><span class="strong" translate="no">' + esc(g.name) + '</span><span class="muted">' + esc(short(g.balance)) + ' / ' + esc(short(g.target)) +
+            '</span></div><div class="bar recap-bar"><div class="fill green" style="width:' + pct + '%"></div></div></div>';
+        }).join('') + '</div>';
+    }
+    return html + '</div>';
+  }
+
+  function renderRecapModal() {
+    var m = ui.recapMonth;
+    var hasGoals = S.state.goals.items.length > 0;
+    return '<div class="overlay"><div class="modal narrow recap-pop"><div class="goal-emoji">📊</div><h2>' + esc(T('Your {month} recap is ready', { month: monthWord(m) })) + '</h2>' +
+      '<p class="muted">' + esc(hasGoals
+        ? T('See how the month went: what you spent, your biggest category and how your goals are doing. You can always find it later in Budget History.')
+        : T('See how the month went: what you spent and your biggest category. You can always find it later in Budget History.')) + '</p>' +
+      '<div class="modal-actions"><button class="pill" data-action="recap-close">' + esc(T('Close')) + '</button>' +
+      '<button class="pill filled" data-action="recap-see">' + esc(T('See recap')) + '</button></div></div></div>';
   }
 
   // ---------- trends ----------
@@ -876,7 +968,7 @@
       '<div class="col-title num">Amount</div><div></div></div>';
     items.forEach(function (e) {
       html += '<div class="row log-grid"><div class="muted">' + dateTimeText(e.date) + '</div>' +
-        '<div><div class="strong" translate="no">' + esc(e.name || '') + '</div>' + (e.recurringId ? '<div class="muted small">Recurring</div>' : '') + originalNote(e) + '</div><div class="num strong">' + money(e.amount) + '</div>' +
+        '<div><div class="strong" translate="no">' + esc(e.name || (e.toSavings ? T('Moved to savings goals') : '')) + '</div>' + (e.recurringId ? '<div class="muted small">Recurring</div>' : '') + originalNote(e) + '</div><div class="num strong">' + money(e.amount) + '</div>' +
         '<div class="num acts"><button class="pill small" data-action="edit-entry" data-id="' + esc(e.id) + '">Edit</button> <button class="pill small" data-action="delete-entry" data-id="' + esc(e.id) + '">Delete</button></div></div>';
     });
     if (items.length === 0) html += '<div class="empty">Nothing logged here yet.</div>';
@@ -886,10 +978,10 @@
   function renderBallerLog() {
     var list = [];
     S.state.entries.forEach(function (e) {
-      if (e.category === S.BALLER) list.push({ id: e.id, date: e.date, title: e.name || T('Spent from Baller Budget'), amount: -e.amount, spending: true, note: originalNote(e) });
+      if (e.category === S.BALLER) list.push({ id: e.id, date: e.date, title: e.name || (e.toSavings ? T('Moved to savings goals') : T('Spent from Baller Budget')), amount: -e.amount, spending: true, note: originalNote(e) });
     });
     S.state.deposits.forEach(function (d) {
-      list.push({ id: d.id, date: d.date, title: T('Funds added'), amount: d.amount, spending: false });
+      list.push({ id: d.id, date: d.date, title: T('Funds added'), amount: d.amount, spending: false, note: originalNote(d) });
     });
     list.sort(function (a, b) { return new Date(b.date) - new Date(a.date); });
 
@@ -948,7 +1040,7 @@
   function renderBallerModal() {
     var deposits = S.state.deposits.slice().sort(function (a, b) { return new Date(b.date) - new Date(a.date); });
     var list = deposits.map(function (d) {
-      return '<div class="edit-row"><span class="grow">' + dateText(d.date) + '</span><span>' + money(d.amount) + '</span>' +
+      return '<div class="edit-row"><span class="grow">' + dateText(d.date) + originalNote(d) + '</span><span>' + money(d.amount) + '</span>' +
         '<button class="pill small" data-action="delete-deposit-modal" data-id="' + esc(d.id) + '">Delete</button></div>';
     }).join('');
     if (!list) list = '<div class="muted">No funds added yet.</div>';
@@ -960,8 +1052,12 @@
       '<div class="sum-line"><span>Spent from the Baller Budget</span><span id="b-spent">' + money(-S.ballerSpent()) + '</span></div>' +
       '<div class="hr"></div><div class="sum-line strong" style="font-size:16px"><span>Balance</span><span id="b-balance">' + money(S.ballerBalance()) + '</span></div></div>' +
       '<div class="card stack-sm"><h3>Add funds</h3><div class="edit-row">' +
-      '<input type="text" inputmode="decimal" placeholder="' + esc(T('Amount ({currency})', { currency: S.state.currency })) + '" style="width:160px" id="b-add" data-enter="add-funds">' +
-      '<button class="pill filled" data-action="add-funds">Add funds</button><span class="muted small">' + esc(ui.ballerMsg) + '</span></div>' +
+      '<input type="text" inputmode="decimal" placeholder="' + esc(T('Amount ({currency})', { currency: ballerCurrency() })) + '" style="width:160px" id="b-add" data-enter="add-funds" value="' + esc(ui.ballerAmt || '') + '">' +
+      '<div class="seg mini" role="group" aria-label="' + esc(T('Currency of this entry')) + '">' + CURRENCIES.map(function (c) {
+        return '<button data-action="baller-currency" data-value="' + c + '" class="' + (ballerCurrency() === c ? 'on' : '') + '" aria-pressed="' + (ballerCurrency() === c) + '">' + c + '</button>';
+      }).join('') + '</div>' +
+      '<button class="pill filled" data-action="add-funds">Add funds</button></div>' +
+      '<div class="muted small" id="b-rate-hint">' + esc(ballerHintText()) + '</div><div class="muted small">' + esc(ui.ballerMsg) + '</div>' +
       '<h3 style="margin-top:6px">Funds added</h3>' + list + '</div>' +
       '<div class="modal-actions"><button class="pill filled" data-action="close-modal">Done</button></div></div></div>';
   }
@@ -1811,7 +1907,14 @@
       '<button class="linkbtn" data-action="goal-since">' + esc(T('change')) + '</button></div>' +
       '<div><b>' + esc(money(v.saved)) + '</b> <span class="muted small">' + esc(T('saved · {amount} in goals', { amount: money(v.inGoals) })) + '</span></div></div>' +
       '<div class="edit-row"><button class="pill small" data-action="goal-addsave"' + (v.savingsName ? '' : ' disabled') + '>＋ ' + esc(T('Add to savings')) + '</button>' +
+      '<button class="pill small" data-action="goal-bbsave">＋ ' + esc(T('From Baller Budget')) + '</button>' +
       '<span class="muted small">' + esc(v.savingsName ? ui.goalsMsg : T('There is no Savings category. Add or restore one in Settings to use this.')) + '</span></div></div>';
+    var excess = S.goalsExcess();
+    if (excess > 0) {
+      html += '<div class="card stack-sm goal-warn"><h3>' + esc(T('Your goals hold {amount} more than your Savings entries add up to.', { amount: money(excess) })) + '</h3>' +
+        '<div class="muted small">' + esc(T('This can happen after you delete or lower a Savings entry. You can take the extra out of your goals, or add the missing entry again.')) + '</div>' +
+        '<div><button class="pill filled" data-action="goals-fix">' + esc(T('Reduce my goals to match')) + '</button></div></div>';
+    }
     v.active.forEach(function (gl, i) { html += goalCard(gl, v, i === v.active.length - 1); });
     if (v.finished.length) {
       html += '<div class="card stack-sm"><h3>Finished goals</h3>' + v.finished.map(function (f) {
@@ -1877,6 +1980,12 @@
         T('Savings entries from this day on go into your goals. Earlier ones are ignored.')) +
         (ui.gs.error ? '<div class="small" style="color:var(--yellow)">' + esc(ui.gs.error) + '</div>' : '');
       actions = '<button class="pill" data-action="close-modal">' + esc(T('Cancel')) + '</button><button class="pill filled" data-action="gs-save">' + esc(T('Save')) + '</button>';
+    } else if (k === 'bbsave') {
+      title = T('Add savings from Baller Budget');
+      body = goalField(esc(T('Amount')) + ' (' + esc(S.state.currency) + ')', '<input type="text" inputmode="decimal" data-bb="amount" data-enter="bb-save" value="' + esc(ui.bb.amount) + '">',
+        T('Available in the Baller Budget: {amount}.', { amount: money(S.ballerBalance()) }) + ' ' + T('This moves money out of your Baller Budget and into your goals. It does not count in this period’s spending.')) +
+        (ui.bb.error ? '<div class="small" style="color:var(--yellow)">' + esc(ui.bb.error) + '</div>' : '');
+      actions = '<button class="pill" data-action="close-modal">' + esc(T('Cancel')) + '</button><button class="pill filled" data-action="bb-save">' + esc(T('Add')) + '</button>';
     } else if (k === 'addsave') {
       title = T('Add to savings');
       body = goalField(esc(T('Amount')) + ' (' + esc(S.state.currency) + ')', '<input type="text" inputmode="decimal" data-as="amount" data-enter="as-save" value="' + esc(ui.as.amount) + '">',
@@ -1946,6 +2055,15 @@
         else { ui.modal = null; render(); }
         break;
       case 'goal-addsave': ui.as = { amount: '', error: '' }; openGoalModal('addsave'); break;
+      case 'goal-bbsave': ui.bb = { amount: '', error: '' }; openGoalModal('bbsave'); break;
+      case 'bb-save': {
+        var bamt = S.parseAmount(ui.bb.amount);
+        if (!(bamt > 0)) { ui.bb.error = T('Type an amount first.'); render(); break; }
+        var res = S.addSavingsFromBaller(bamt);
+        if (!res.ok) { ui.bb.error = T('Your Baller Budget only has {amount}.', { amount: money(res.balance || 0) }); render(); break; }
+        ui.goalsMsg = T('Moved {amount} from the Baller Budget into savings.', { amount: money(bamt) });
+        ui.modal = null; render(); break;
+      }
       case 'as-save': {
         var amt = S.parseAmount(ui.as.amount);
         if (!(amt > 0)) { ui.as.error = T('Type an amount first.'); render(); break; }
@@ -2057,6 +2175,12 @@
       I18N.apply(app);
       return;
     }
+    // the month-end recap pops up once, the first time the app is opened after a month ends
+    if (!ui.modal && !ui.tour && !ui.recapChecked && !window.__noRecap && ui.screen.name === 'home' && (S.state.tourSeen || window.__noTour)) {
+      ui.recapChecked = true;
+      var due = S.recapDue();
+      if (due) { ui.recapMonth = due; ui.modal = 'recap'; }
+    }
     // remember where the person was scrolled, so a click doesn't throw them back to the top
     var keep = { main: 0, side: 0, modal: 0, win: window.pageYOffset || 0, sc: JSON.stringify(ui.screen), md: ui.modal || '' };
     var o1 = document.getElementById('main'), o2 = document.querySelector('.sidebar'), o3 = document.querySelector('.modal');
@@ -2077,10 +2201,11 @@
     var modal = '';
     if (ui.modal === 'settings') modal = renderSettingsModal();
     else if (ui.modal === 'baller') modal = renderBallerModal();
+    else if (ui.modal === 'recap' && ui.recapMonth) modal = renderRecapModal();
     else if (ui.modal === 'edit' && ui.edit) modal = renderEditModal();
     else if (ui.modal === 'import' && ui.review) modal = renderImportModal();
     else if (ui.modal === 'csvmap' && ui.csv) modal = renderCsvModal();
-    else if (['goal', 'withdraw', 'finish', 'gsince', 'addsave'].indexOf(ui.modal) >= 0) modal = renderGoalModal();
+    else if (['goal', 'withdraw', 'finish', 'gsince', 'addsave', 'bbsave'].indexOf(ui.modal) >= 0) modal = renderGoalModal();
     app.innerHTML = '<div class="shell' + (ui.menuOpen ? ' menu-open' : '') + '">' +
       '<div class="topbar"><button class="menu-btn" data-action="open-menu" aria-label="Menu">☰</button><div class="logo-sm"><b>Stipend</b>Tracker</div></div>' +
       '<div class="scrim" data-action="close-menu"></div>' +
@@ -2209,11 +2334,29 @@
     var value = S.parseAmount(input ? input.value : '');
     if (value === null || value <= 0) {
       ui.ballerMsg = T('Type an amount first.');
-    } else {
-      S.addDeposit(value);
-      ui.ballerMsg = T('Added {amount}.', { amount: money(value) });
+      render();
+      return;
     }
-    render();
+    var from = ballerCurrency(), main = S.state.currency;
+    if (from === main) {
+      S.addDeposit(value);
+      ui.ballerAmt = '';
+      ui.ballerMsg = T('Added {amount}.', { amount: money(value) });
+      render();
+      return;
+    }
+    S.getRate(from, main, new Date()).then(function (r) {
+      var converted = Math.round(value * r.rate * 100) / 100;
+      if (!(converted > 0)) { ui.ballerMsg = T('That amount is too small to convert.'); render(); return; }
+      S.addDeposit(converted, { originalAmount: value, originalCurrency: from, rate: r.rate, approx: r.source === 'old' });
+      ui.ballerMsg = T('Added {amount}.', { amount: S.moneyIn(from, value) + ' → ' + money(converted) }) +
+        (r.source === 'old' ? ' ' + T('⚠ Approximate rate: you are offline, so the newest saved rate was used.') : '');
+      ui.ballerCur = ''; ui.ballerRate = null; ui.ballerAmt = '';
+      render();
+    }).catch(function () {
+      ui.ballerMsg = T("Couldn't get an exchange rate. Connect to the internet once and try again, or switch back to {main}.", { main: main });
+      render();
+    });
   }
 
   function addCategoryFromModal() {
@@ -2296,6 +2439,19 @@
       case 'go-history': go({ name: 'history' }); break;
       case 'toggle-cats': ui.showCategories = !ui.showCategories; render(); break;
       case 'open-category': go({ name: 'category', category: el.getAttribute('data-name') }); break;
+      case 'recap-close': case 'recap-see': {
+        var rm = ui.recapMonth;
+        if (rm) S.markRecapSeen(S.periodRange(rm).key);
+        ui.modal = null;
+        if (action === 'recap-see' && rm) go({ name: 'month', month: rm }); else render();
+        break;
+      }
+      case 'goals-fix': {
+        var fixed = S.fixGoalsExcess();
+        ui.goalsMsg = T('Took {amount} out of your goals.', { amount: money(fixed) });
+        render();
+        break;
+      }
       case 'open-month': go({ name: 'month', month: new Date(Number(el.getAttribute('data-month'))) }); break;
       case 'add-entry': addEntryFromForm(); break;
       case 'undo-entry': undoEntry(); break;
@@ -2303,7 +2459,8 @@
       case 'delete-deposit': S.removeDeposit(el.getAttribute('data-id')); render(); break;
       case 'delete-deposit-modal': S.removeDeposit(el.getAttribute('data-id')); render(); break;
       case 'open-settings': ui.modal = 'settings'; ui.settingsMsg = ''; ui.periodMsg = ''; ui.recMsg = ''; ui.confirmReset = false; ui.pendingImport = null; ui.importError = ''; render(); break;
-      case 'open-baller': ui.modal = 'baller'; ui.ballerMsg = ''; render(); break;
+      case 'open-baller': ui.modal = 'baller'; ui.ballerMsg = ''; ui.ballerCur = ''; ui.ballerRate = null; ui.ballerAmt = ''; render(); break;
+      case 'baller-currency': ui.ballerCur = el.getAttribute('data-value'); ui.ballerRate = null; render(); lookupBallerRate(); break;
       case 'close-modal': ui.modal = null; render(); break;
       case 'add-funds': addFunds(); break;
       case 'add-cat': addCategoryFromModal(); break;
@@ -2324,7 +2481,7 @@
       case 'go-goals': go({ name: 'goals' }); break;
       case 'reload-app': window.location.reload(); break;
       case 'goal-add': case 'goal-edit': case 'goal-save': case 'goal-delete': case 'goal-up': case 'goal-down': case 'goal-withdraw': case 'wd-save':
-      case 'goal-finish': case 'fin-save': case 'goal-reopen': case 'goal-remove': case 'goal-since': case 'gs-save': case 'goal-addsave': case 'as-save':
+      case 'goal-finish': case 'fin-save': case 'goal-reopen': case 'goal-remove': case 'goal-since': case 'gs-save': case 'goal-addsave': case 'as-save': case 'goal-bbsave': case 'bb-save':
         goalAction(action, el); break;
       case 'cal-period': ui.calKey = el.getAttribute('data-key'); render(); break;
       case 'snooze-backup': S.snoozeBackup(); render(); break;
@@ -2435,6 +2592,8 @@
     if (t.hasAttribute('data-wd') && ui.wd) { ui.wd[t.getAttribute('data-wd')] = t.value; return; }
     if (t.hasAttribute('data-gs') && ui.gs) { ui.gs.value = t.value; return; }
     if (t.hasAttribute('data-as') && ui.as) { ui.as.amount = t.value; return; }
+    if (t.hasAttribute('data-bb') && ui.bb) { ui.bb.amount = t.value; return; }
+    if (t.id === 'b-add') { ui.ballerAmt = t.value; updateBallerHint(); return; }
     if (t.hasAttribute('data-rec')) {
       ui.rec[t.getAttribute('data-rec')] = t.value;
       return;
